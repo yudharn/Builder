@@ -437,4 +437,84 @@ jobs:
           set -euo pipefail
           export MORPHE_DATA_DIR="$RUNNER_TEMP/morphe-data"
           mkdir -p "$MORPHE_DATA_DIR" "$RUNNER_TEMP/out"
-          STOCK="
+          STOCK="$RUNNER_TEMP/stock.apk"
+
+          # One stock APK, one pass per mode. Any failure stops the run before publishing.
+          for MODE in $BUILD_MODES; do
+            echo "::group::Patch ($MODE)"
+            FINAL="$RUNNER_TEMP/out/$APK_BASE-${MODE^^}.apk"
+            ARGS=(patch -p "$RUNNER_TEMP/bins/patches.mpp" -r "$RUNNER_TEMP/result-$MODE.json")
+
+            if [ "$MODE" = "root" ]; then
+              # Keep the official package name; build unsigned, then restore Google's signing block
+              PATCHED="$RUNNER_TEMP/unsigned.apk"
+              ARGS+=(-d "Package Rename" --unsigned -o "$PATCHED")
+            else
+              ARGS+=(-o "$FINAL")
+              if [ -n "$KEYSTORE_BASE64" ]; then
+                echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/morphe.keystore"
+                ARGS+=(--keystore "$RUNNER_TEMP/morphe.keystore")
+                ENTRY_PW="${KEYSTORE_ENTRY_PASSWORD:-$KEYSTORE_PASSWORD}"
+                if [ -n "$KEYSTORE_PASSWORD" ]; then ARGS+=(--keystore-password "$KEYSTORE_PASSWORD"); fi
+                if [ -n "$KEYSTORE_ALIAS" ]; then ARGS+=(--keystore-entry-alias "$KEYSTORE_ALIAS"); fi
+                if [ -n "$ENTRY_PW" ]; then ARGS+=(--keystore-entry-password "$ENTRY_PW"); fi
+                echo "Using the keystore from secrets."
+              else
+                echo "::warning::KEYSTORE_BASE64 is not set: signing with a random key. Uninstall the previous patched Gboard before installing this build."
+              fi
+            fi
+
+            java -jar "$RUNNER_TEMP/bins/morphe.jar" "${ARGS[@]}" "$STOCK"
+
+            if [ "$MODE" = "root" ]; then
+              # --unsigned also skips zip alignment, so align before restoring the signing block
+              TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+              "$TOOLS/zipalign" -f -P 16 4 "$PATCHED" "$PATCHED.aligned" 2>/dev/null \
+                || "$TOOLS/zipalign" -f -p 4 "$PATCHED" "$PATCHED.aligned"
+              python3 -I "$RUNNER_TEMP/bins/keep_original_signature.py" "$STOCK" "$PATCHED.aligned" "$FINAL"
+              "$TOOLS/zipalign" -c 4 "$FINAL" || { echo "::error::Patched APK is not aligned"; exit 1; }
+              GOT_PKG=$("$TOOLS/aapt2" dump badging "$FINAL" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+              [ "$GOT_PKG" = "$PKG" ] || { echo "::error::Root build has the wrong package: $GOT_PKG"; exit 1; }
+            fi
+            [ -f "$FINAL" ] || { echo "::error::Patched APK not found"; exit 1; }
+            echo "::endgroup::"
+          done
+
+      # --latest=false: the YouTube workflow reads the "latest" release of this repo,
+      # so a Gboard release must never take that spot
+      - name: Publish to Releases
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.MORPHE_PAT }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$RELEASE_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP"/out/*.apk -R "$RELEASE_REPO" --clobber
+          else
+            gh release create "$TAG" "$RUNNER_TEMP"/out/*.apk -R "$RELEASE_REPO" --latest=false \
+              --title "Gboard $VERSION · Morphe $PATCH_TAG" --notes "Uploading..."
+          fi
+
+          # Write the notes from everything now in the release, including APKs from earlier runs
+          mkdir -p "$RUNNER_TEMP/all"
+          cd "$RUNNER_TEMP/all"
+          gh release download "$TAG" -R "$RELEASE_REPO" -p '*.apk' --clobber
+          {
+            echo "Gboard \`$VERSION\` + Morphe patches \`$PATCH_TAG\` (arm64-v8a)"
+            echo
+            echo "Patches by [jasonwu1994](https://github.com/$PATCH_REPO), build by Yudharn. Menu and page title: $PAGE_TITLE."
+            if [ -f "$APK_BASE-NONROOT.apk" ]; then
+              echo
+              echo "**NONROOT**: installs alongside the stock Gboard (app name: GboardWu). No root needed."
+            fi
+            if [ -f "$APK_BASE-ROOT.apk" ]; then
+              echo
+              echo "**ROOT**: original package name and Google signing block. Requires root with CorePatch (signature/digest verification disabled). Replaces the stock Gboard."
+            fi
+            echo
+            echo "SHA-256:"
+            echo '```'
+            sha256sum ./*.apk | sed 's#  \./#  #'
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" -R "$RELEASE_REPO" --notes-file "$RUNNER_TEMP/notes.md"
