@@ -1,8 +1,13 @@
-name: Morphe Gboard (Non-Root)
+name: Morphe Gboard (Root / Non-Root)
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "nonroot = renamed package, installs beside stock Gboard. root = original package and signature, needs CorePatch"
+        type: choice
+        options: [nonroot, root]
+        default: nonroot
       apk_url:
         description: "Direct link to a stock Gboard APK (empty = try APKMirror, APKPure, then Google Play)"
         type: string
@@ -22,6 +27,7 @@ concurrency:
 env:
   PKG: com.google.android.inputmethod.latin
   PATCH_REPO: jasonwu1994/Gboard-patches
+  MODE: ${{ inputs.mode }}
   # Official Gboard signing certificates (SHA-256), taken from the patch source
   OFFICIAL_CERTS: "7ce83c1b71f3d572fed04c8d40c5cb10ff75e6d87d9df6fbd53f0468c2905053 f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83"
   GH_TOKEN: ${{ github.token }}
@@ -64,12 +70,12 @@ jobs:
             '.patches[].compatiblePackages[$p]? // empty | .[]' \
             "$RUNNER_TEMP/patches-list.json" | sort -uV | tail -n1)
           [ -n "$VERSION" ] || { echo "::error::No Gboard version found in patches-list.json"; exit 1; }
-          TAG="gboard-${VERSION}-patch-${PATCH_TAG}"
+          TAG="gboard-${VERSION}-patch-${PATCH_TAG}-${MODE}"
           {
             echo "PATCH_TAG=$PATCH_TAG"
             echo "VERSION=$VERSION"
             echo "TAG=$TAG"
-            echo "APK_NAME=Gboard-${VERSION}-Morphe-${PATCH_TAG}.apk"
+            echo "APK_NAME=Gboard-${VERSION}-Morphe-${PATCH_TAG}-${MODE^^}.apk"
           } >> "$GITHUB_ENV"
           echo "Patches $PATCH_TAG -> Gboard $VERSION"
 
@@ -232,6 +238,81 @@ jobs:
               || { echo "::error::Could not download a usable Gboard $VERSION APK. Set the apk_url input."; exit 1; }
           fi
 
+      - name: Write the original-signature script
+        if: steps.check.outputs.skip != 'true' && env.MODE == 'root'
+        run: |
+          cat > "$RUNNER_TEMP/bins/keep_original_signature.py" <<'PY'
+          #!/usr/bin/env python3
+          """Copy the APK Signing Block (v2/v3) from a stock APK into a patched, unsigned APK.
+
+          usage: keep_original_signature.py <stock.apk|.apkm|.xapk|.apks> <patched-unsigned.apk> <out.apk>
+          """
+          import io
+          import struct
+          import sys
+          import zipfile
+
+          MAGIC = b"APK Sig Block 42"
+
+
+          def locate(d):
+              eocd = d.rfind(b"PK\x05\x06", max(0, len(d) - 65557))
+              if eocd < 0:
+                  sys.exit("not a zip file")
+              cd = struct.unpack_from("<I", d, eocd + 16)[0]
+              z64 = None
+              if cd == 0xFFFFFFFF:
+                  loc = d.rfind(b"PK\x06\x07", 0, eocd)
+                  z64 = struct.unpack_from("<Q", d, loc + 8)[0]
+                  cd = struct.unpack_from("<Q", d, z64 + 48)[0]
+              start = cd
+              if d[cd - 16:cd] == MAGIC:
+                  size = struct.unpack_from("<Q", d, cd - 24)[0]
+                  start = cd - size - 8
+              return start, cd, eocd, z64
+
+
+          def base_apk(path):
+              d = open(path, "rb").read()
+              if path.endswith(".apk"):
+                  return d
+              with zipfile.ZipFile(io.BytesIO(d)) as z:
+                  apks = [i for i in z.infolist() if i.filename.endswith(".apk")]
+                  base = [i for i in apks if i.filename.split("/")[-1] == "base.apk"]
+                  main = base[0] if base else max(apks, key=lambda i: i.file_size)
+                  return z.read(main)
+
+
+          def main():
+              stock, patched, out = sys.argv[1:4]
+              s = base_apk(stock)
+              s_start, s_cd, _, _ = locate(s)
+              if s_start == s_cd:
+                  sys.exit("stock APK has no v2/v3 signing block")
+              block = s[s_start:s_cd]
+
+              p = open(patched, "rb").read()
+              p_start, p_cd, _, _ = locate(p)
+              p = p[:p_start] + p[p_cd:]          # drop an existing block, if any
+              _, cd, eocd, z64 = locate(p)
+
+              new = bytearray(p[:cd] + block + p[cd:])
+              shift = len(block)
+              new_cd = cd + shift
+              struct.pack_into("<I", new, eocd + shift + 16, min(new_cd, 0xFFFFFFFF))
+              if z64 is not None:
+                  struct.pack_into("<Q", new, z64 + shift + 48, new_cd)
+                  loc = bytes(new).rfind(b"PK\x06\x07", 0, eocd + shift)
+                  struct.pack_into("<Q", new, loc + 8, z64 + shift)
+
+              open(out, "wb").write(new)
+              print(f"signing block copied ({len(block)} bytes) -> {out}")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
       - name: Patch Gboard
         if: steps.check.outputs.skip != 'true'
         env:
@@ -243,22 +324,42 @@ jobs:
           set -euo pipefail
           export MORPHE_DATA_DIR="$RUNNER_TEMP/morphe-data"
           mkdir -p "$MORPHE_DATA_DIR" "$RUNNER_TEMP/out"
-          ARGS=(patch -p "$RUNNER_TEMP/bins/patches.mpp"
-                -o "$RUNNER_TEMP/out/$APK_NAME"
-                -r "$RUNNER_TEMP/result.json")
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/morphe.keystore"
-            ARGS+=(--keystore "$RUNNER_TEMP/morphe.keystore")
-            ENTRY_PW="${KEYSTORE_ENTRY_PASSWORD:-$KEYSTORE_PASSWORD}"
-            if [ -n "$KEYSTORE_PASSWORD" ]; then ARGS+=(--keystore-password "$KEYSTORE_PASSWORD"); fi
-            if [ -n "$KEYSTORE_ALIAS" ]; then ARGS+=(--keystore-entry-alias "$KEYSTORE_ALIAS"); fi
-            if [ -n "$ENTRY_PW" ]; then ARGS+=(--keystore-entry-password "$ENTRY_PW"); fi
-            echo "Using the keystore from secrets."
+          STOCK="$RUNNER_TEMP/stock.apk"
+          FINAL="$RUNNER_TEMP/out/$APK_NAME"
+          ARGS=(patch -p "$RUNNER_TEMP/bins/patches.mpp" -r "$RUNNER_TEMP/result.json")
+
+          if [ "$MODE" = "root" ]; then
+            # Keep the official package name; build unsigned, then restore Google's signing block
+            PATCHED="$RUNNER_TEMP/unsigned.apk"
+            ARGS+=(-d "Package Rename" --unsigned -o "$PATCHED")
           else
-            echo "::warning::KEYSTORE_BASE64 is not set: signing with a random key. Uninstall the previous patched Gboard before installing this build."
+            ARGS+=(-o "$FINAL")
+            if [ -n "$KEYSTORE_BASE64" ]; then
+              echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/morphe.keystore"
+              ARGS+=(--keystore "$RUNNER_TEMP/morphe.keystore")
+              ENTRY_PW="${KEYSTORE_ENTRY_PASSWORD:-$KEYSTORE_PASSWORD}"
+              if [ -n "$KEYSTORE_PASSWORD" ]; then ARGS+=(--keystore-password "$KEYSTORE_PASSWORD"); fi
+              if [ -n "$KEYSTORE_ALIAS" ]; then ARGS+=(--keystore-entry-alias "$KEYSTORE_ALIAS"); fi
+              if [ -n "$ENTRY_PW" ]; then ARGS+=(--keystore-entry-password "$ENTRY_PW"); fi
+              echo "Using the keystore from secrets."
+            else
+              echo "::warning::KEYSTORE_BASE64 is not set: signing with a random key. Uninstall the previous patched Gboard before installing this build."
+            fi
           fi
-          java -jar "$RUNNER_TEMP/bins/morphe.jar" "${ARGS[@]}" "$RUNNER_TEMP/stock.apk"
-          [ -f "$RUNNER_TEMP/out/$APK_NAME" ] || { echo "::error::Patched APK not found"; exit 1; }
+
+          java -jar "$RUNNER_TEMP/bins/morphe.jar" "${ARGS[@]}" "$STOCK"
+
+          if [ "$MODE" = "root" ]; then
+            # --unsigned also skips zip alignment, so align before restoring the signing block
+            TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+            "$TOOLS/zipalign" -f -P 16 4 "$PATCHED" "$PATCHED.aligned" 2>/dev/null \
+              || "$TOOLS/zipalign" -f -p 4 "$PATCHED" "$PATCHED.aligned"
+            python3 -I "$RUNNER_TEMP/bins/keep_original_signature.py" "$STOCK" "$PATCHED.aligned" "$FINAL"
+            "$TOOLS/zipalign" -c 4 "$FINAL" || { echo "::error::Patched APK is not aligned"; exit 1; }
+            GOT_PKG=$("$TOOLS/aapt2" dump badging "$FINAL" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+            [ "$GOT_PKG" = "$PKG" ] || { echo "::error::Root build has the wrong package: $GOT_PKG"; exit 1; }
+          fi
+          [ -f "$FINAL" ] || { echo "::error::Patched APK not found"; exit 1; }
 
       # --latest=false: the YouTube workflow reads the "latest" release of this repo,
       # so a Gboard release must never take that spot
@@ -270,9 +371,13 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/out"
           {
-            echo "Gboard \`$VERSION\` + Morphe patches \`$PATCH_TAG\` (non-root, arm64-v8a)"
+            echo "Gboard \`$VERSION\` + Morphe patches \`$PATCH_TAG\` ($MODE, arm64-v8a)"
             echo
-            echo "Installs alongside the stock Gboard (app name: GboardWu)."
+            if [ "$MODE" = "root" ]; then
+              echo "Original package name and Google signing block. Requires root with CorePatch (signature/digest verification disabled). Replaces the stock Gboard."
+            else
+              echo "Installs alongside the stock Gboard (app name: GboardWu)."
+            fi
             echo
             echo "SHA-256:"
             echo '```'
@@ -284,6 +389,6 @@ jobs:
             gh release edit "$TAG" -R "$RELEASE_REPO" --notes-file "$RUNNER_TEMP/notes.md"
           else
             gh release create "$TAG" "$APK_NAME" -R "$RELEASE_REPO" --latest=false \
-              --title "Gboard $VERSION · Morphe $PATCH_TAG" --notes-file "$RUNNER_TEMP/notes.md"
+              --title "Gboard $VERSION · Morphe $PATCH_TAG (${MODE^^})" --notes-file "$RUNNER_TEMP/notes.md"
           fi
           
