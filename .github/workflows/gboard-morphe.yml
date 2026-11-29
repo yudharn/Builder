@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       apk_url:
-        description: "Direct link to a stock Gboard APK (empty = try APKPure, then Google Play)"
+        description: "Direct link to a stock Gboard APK (empty = try APKMirror, APKPure, then Google Play)"
         type: string
         default: ""
       force_build:
@@ -94,6 +94,83 @@ jobs:
           gh release download -R MorpheApp/morphe-desktop -p '*-all.jar' -O morphe.jar
           gh release download "$PATCH_TAG" -R "$PATCH_REPO" -p '*.mpp' -O patches.mpp
 
+      - name: Write the APKMirror downloader
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          sudo python3 -m pip install --quiet --break-system-packages beautifulsoup4
+          cat > "$RUNNER_TEMP/bins/fetch_apkmirror.py" <<'PY'
+          import http.cookiejar
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          from bs4 import BeautifulSoup
+
+          # Usage: fetch_apkmirror.py <version> <out.apk>
+          # Same download flow as the YouTube workflow, adjusted for Gboard URLs and version names
+          SITE = "https://www.apkmirror.com"
+          UA = "Mozilla/5.0 (X11; Linux x86_64; rv:108.0) Gecko/20100101 Firefox/108.0"
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+
+          def get(url, binary=False):
+              req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+              with opener.open(req, timeout=60) as r:
+                  data = r.read()
+              return data if binary else data.decode("utf-8", "replace")
+
+
+          def soup(url):
+              return BeautifulSoup(get(url), "html.parser")
+
+
+          def find_variant(version):
+              number = version.split("-")[0].replace(".", "-")
+              base = f"{SITE}/apk/google-inc/gboard/gboard-the-google-keyboard-{number}-release"
+              # Beta and stable builds share a version number and may sit on separate pages
+              for release in (base + "/", base + "-2/", base + "-3/"):
+                  try:
+                      page = soup(release)
+                  except Exception as e:
+                      print(f"apkmirror: {release} -> {e}")
+                      continue
+                  picks = []
+                  for row in page.select("div.table-row.headerFont"):
+                      link = row.select_one("a.accent_color[href]") or row.select_one("a[href]")
+                      if not link or "-download" not in link["href"]:
+                          continue
+                      tokens = [t.strip() for t in row.get_text("\n").split("\n") if t.strip()]
+                      print("apkmirror row:", " | ".join(tokens))
+                      # Exact version name (not beta or lite) and a single APK, never a BUNDLE
+                      if version in tokens and "APK" in tokens and "BUNDLE" not in tokens:
+                          dpi = next((t for t in tokens if "dpi" in t), "")
+                          picks.append((0 if dpi in ("nodpi", "anydpi") else 1, urllib.parse.urljoin(SITE, link["href"])))
+                  if picks:
+                      return min(picks)[1]
+              sys.exit(f"apkmirror: no single APK found for {version}")
+
+
+          def main():
+              version, out = sys.argv[1:3]
+              page = soup(find_variant(version))
+              button = page.select_one("a.downloadButton[href]") or page.select_one("a.btn[href]")
+              if not button:
+                  sys.exit("apkmirror: download button not found")
+              page = soup(urllib.parse.urljoin(SITE, button["href"]))
+              final = page.select_one('a[rel="nofollow"][href*="download.php"]') or page.select_one('span > a[rel="nofollow"][href]')
+              if not final:
+                  sys.exit("apkmirror: final download link not found")
+              data = get(urllib.parse.urljoin(SITE, final["href"]), binary=True)
+              if data[:2] != b"PK":
+                  sys.exit(f"apkmirror: not a zip file ({len(data)} bytes, probably a block page)")
+              with open(out, "wb") as f:
+                  f.write(data)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
       - name: Download the stock Gboard APK
         if: steps.check.outputs.skip != 'true'
         env:
@@ -126,16 +203,19 @@ jobs:
             echo "::warning::APK is not signed by Google"; return 1
           }
 
-          try_source() { # <apk-pure|google-play>
+          try_source() { # <apkmirror|apk-pure|google-play>
             local dir="$RUNNER_TEMP/dl-$1" f
             mkdir -p "$dir"
-            if [ "$1" = "apk-pure" ]; then
-              "$APKEEP" -a "$PKG@$VERSION" -d apk-pure -o arch=arm64-v8a "$dir" || return 1
+            if [ "$1" = "apkmirror" ]; then
+              python3 -I "$RUNNER_TEMP/bins/fetch_apkmirror.py" "$VERSION" "$dir/apkmirror.apk" || return 1
+            elif [ "$1" = "apk-pure" ]; then
+              "$APKEEP" -a "$PKG@$VERSION" -d apk-pure -o "acknowledge_dangers=true,arch=arm64-v8a" "$dir" || return 1
             else
               [ -n "$GPLAY_EMAIL" ] && [ -n "$GPLAY_AAS_TOKEN" ] || { echo "No GPLAY_EMAIL/GPLAY_AAS_TOKEN secrets, skipping"; return 1; }
               # Play only serves its current version; check() rejects any other version
               "$APKEEP" -a "$PKG" -d google-play -e "$GPLAY_EMAIL" -t "$GPLAY_AAS_TOKEN" -o device=px_9a "$dir" || return 1
             fi
+            echo "Files from $1:"; find "$dir" -type f -printf '  %f (%s bytes)\n'
             while IFS= read -r f; do
               if check "$f"; then cp "$f" "$OUT"; return 0; fi
             done < <(find "$dir" -type f -name '*.apk')
@@ -148,7 +228,7 @@ jobs:
           else
             gh release download -R EFForg/apkeep -p 'apkeep-x86_64-unknown-linux-gnu' -O "$APKEEP"
             chmod +x "$APKEEP"
-            try_source apk-pure || try_source google-play \
+            try_source apkmirror || try_source apk-pure || try_source google-play \
               || { echo "::error::Could not download a usable Gboard $VERSION APK. Set the apk_url input."; exit 1; }
           fi
 
@@ -206,3 +286,4 @@ jobs:
             gh release create "$TAG" "$APK_NAME" -R "$RELEASE_REPO" --latest=false \
               --title "Gboard $VERSION · Morphe $PATCH_TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
+          
