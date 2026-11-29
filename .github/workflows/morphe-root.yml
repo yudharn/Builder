@@ -1,4 +1,4 @@
-name: Morphe YouTube + YouTube Music (Root / no MicroG)
+name: Morphe YouTube + YouTube Music + Gboard (Root)
 
 # What it does:
 #  1. Fetch the latest Morphe CLI + Morphe patches (dev or stable channel)
@@ -6,6 +6,7 @@ name: Morphe YouTube + YouTube Music (Root / no MicroG)
 #  3. Download the stock APK (APKPure via apkeep, or from apk_url)
 #  4. Patch WITHOUT "GmsCore support" -> original package name (no MicroG)
 #  5. Upload to GitHub Releases (skipped if this version combo was already built)
+#  Gboard (root, jasonwu1994/Gboard-patches) is built by its own job and goes into the same release
 
 on:
   workflow_dispatch:
@@ -13,7 +14,7 @@ on:
       apps:
         description: "Apps to build"
         type: choice
-        options: [all, youtube, music]
+        options: [all, youtube, music, gboard]
         default: all
       patches_channel:
         description: "Morphe patches channel"
@@ -34,6 +35,10 @@ on:
         default: ""
       music_apk_url:
         description: "Optional: direct link to a stock YouTube Music APK (arm64-v8a)"
+        type: string
+        default: ""
+      gboard_apk_url:
+        description: "Optional: direct link to a stock Gboard APK (single arm64-v8a APK)"
         type: string
         default: ""
       include_experimental:
@@ -138,6 +143,7 @@ jobs:
           }')
           case "$APPS" in
             youtube) M="[$YT]" ;;
+            gboard)  M="[]" ;;
             music)   M="[$YTM]" ;;
             *)       M="[$YT,$YTM]" ;;
           esac
@@ -150,6 +156,7 @@ jobs:
 
   build:
     needs: plan
+    if: inputs.apps != 'gboard'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -862,8 +869,420 @@ jobs:
           path: out/
           retention-days: 3
 
+  gboard:
+    needs: plan
+    if: contains(fromJSON('["all","gboard"]'), inputs.apps || 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    name: Gboard
+    env:
+      PKG: com.google.android.inputmethod.latin
+      PATCH_REPO: jasonwu1994/Gboard-patches
+      # Title of the menu entry in Gboard settings and of the patches page
+      PAGE_TITLE: "Patches - Build By Yudharn"
+      # Official Gboard signing certificates (SHA-256), taken from the patch source
+      OFFICIAL_CERTS: "7ce83c1b71f3d572fed04c8d40c5cb10ff75e6d87d9df6fbd53f0468c2905053 f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83"
+    steps:
+      - name: Setup Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Find the version supported by the patches
+        run: |
+          set -euo pipefail
+          PATCH_TAG=$(gh api "repos/$PATCH_REPO/releases/latest" --jq .tag_name)
+          mkdir -p "$RUNNER_TEMP/bins"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/patches-list.json" \
+            "https://raw.githubusercontent.com/$PATCH_REPO/$PATCH_TAG/patches-list.json"
+          VERSION=$(jq -r --arg p "$PKG" \
+            '.patches[].compatiblePackages[$p]? // empty | .[]' \
+            "$RUNNER_TEMP/patches-list.json" | sort -uV | tail -n1)
+          [ -n "$VERSION" ] || { echo "::error::No Gboard version found in patches-list.json"; exit 1; }
+          {
+            echo "PATCH_TAG=$PATCH_TAG"
+            echo "VERSION=$VERSION"
+            echo "APK_NAME=Gboard-${VERSION%%-*}-Morphe-${PATCH_TAG#v}-ROOT.apk"
+          } >> "$GITHUB_ENV"
+          echo "Patches $PATCH_TAG -> Gboard $VERSION"
+
+      - name: Check the latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.MORPHE_PAT }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          HAVE=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.assets[].name' 2>/dev/null || true)
+          if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$APK_NAME" <<< "$HAVE"; then
+            echo "$APK_NAME is already in the latest release, reusing it instead of rebuilding."
+            gh release download -R "$RELEASE_REPO" -p "$APK_NAME" -D "$RUNNER_TEMP/out" --clobber
+            echo "reused" > "$RUNNER_TEMP/out/gboard.status"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Morphe CLI and patches
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bins"
+          gh release download -R MorpheApp/morphe-desktop -p '*-all.jar' -O morphe.jar
+          gh release download "$PATCH_TAG" -R "$PATCH_REPO" -p '*.mpp' -O patches.mpp
+
+      - name: Set the patches title
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq smali
+          cat > "$RUNNER_TEMP/bins/set_page_title.py" <<'PY'
+          import os
+          import re
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+
+          # Usage: set_page_title.py <patches.mpp> <new title>
+          # Renames "Patches": the page title (extension DEX) and the Gboard settings entry (patch class)
+          ENTRY = "extensions/gboard-patches.rve"
+          MENU_CLASS = "dev/jason/gboardpatches/patches/gboard/shared/GboardPatchesSettingsPatchKt.class"
+          FOLDER = "dev/jason/gboardpatches/extension/settings"
+          FILES = ("GboardSettingsTextCatalog.smali", "GboardPatchesSettingsActivity.smali")
+          # Only string constants that are exactly "Patches"
+          PATTERN = re.compile(r'^(\s*(?:const-string(?:/jumbo)? \w+,|\.field .*TOOLBAR_TITLE_PATCHES:Ljava/lang/String; =) )"Patches"$', re.M)
+
+
+          def set_menu_title(data, title):
+              # Rewrite the "Patches" constant in a Java class file. Constant pool entries are
+              # referenced by index, so the new text may have a different length.
+              count = struct.unpack_from(">H", data, 8)[0]
+              out, pos, i, found = bytearray(data[:10]), 10, 1, 0
+              sizes = {3: 5, 4: 5, 5: 9, 6: 9, 7: 3, 8: 3, 9: 5, 10: 5, 11: 5, 12: 5, 15: 4, 16: 3, 17: 5, 18: 5, 19: 3, 20: 3}
+              while i < count:
+                  tag = data[pos]
+                  if tag == 1:
+                      size = 3 + struct.unpack_from(">H", data, pos + 1)[0]
+                      if data[pos + 3:pos + size] == b"Patches":
+                          new = title.encode("ascii")
+                          out += struct.pack(">BH", 1, len(new)) + new
+                          found += 1
+                      else:
+                          out += data[pos:pos + size]
+                  else:
+                      size = sizes[tag]
+                      out += data[pos:pos + size]
+                  pos += size
+                  i += 2 if tag in (5, 6) else 1  # long and double take two slots
+              if found != 1:
+                  sys.exit('"Patches" not found in the settings entry class, the patches layout changed')
+              return bytes(out) + data[pos:]
+
+
+          def main():
+              mpp, title = sys.argv[1], sys.argv[2]
+              if not re.fullmatch(r"[A-Za-z0-9 ._()|-]{1,40}", title):
+                  sys.exit("title: use 1-40 letters, digits, spaces or . _ ( ) | -")
+              work = tempfile.mkdtemp()
+              dex, new_dex, tree = (os.path.join(work, n) for n in ("in.dex", "out.dex", "smali"))
+              with zipfile.ZipFile(mpp) as z, open(dex, "wb") as f:
+                  f.write(z.read(ENTRY))
+              subprocess.run(["baksmali", "d", "--api", "26", dex, "-o", tree], check=True)
+              total = 0
+              for name in FILES:
+                  path = os.path.join(tree, FOLDER, name)
+                  with open(path, encoding="utf-8") as f:
+                      text, n = PATTERN.subn(lambda m: m.group(1) + '"' + title + '"', f.read())
+                  if not n:
+                      sys.exit(f'"Patches" not found in {name}, the patches layout changed')
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(text)
+                  total += n
+              subprocess.run(["smali", "a", "--api", "26", tree, "-o", new_dex], check=True)
+              tmp = mpp + ".tmp"
+              menu_done = False
+              with zipfile.ZipFile(mpp) as src, zipfile.ZipFile(tmp, "w") as dst, open(new_dex, "rb") as f:
+                  for info in src.infolist():
+                      data = f.read() if info.filename == ENTRY else src.read(info)
+                      if info.filename == MENU_CLASS:
+                          data = set_menu_title(data, title)
+                          menu_done = True
+                      dst.writestr(info, data, compress_type=info.compress_type)
+              if not menu_done:
+                  sys.exit("settings entry class not found, the patches layout changed")
+              os.replace(tmp, mpp)
+              shutil.rmtree(work)
+              print(f"title set to: {title} (page: {total} strings, settings entry: 1)")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 -I "$RUNNER_TEMP/bins/set_page_title.py" "$RUNNER_TEMP/bins/patches.mpp" "$PAGE_TITLE"
+
+      - name: Write the APKMirror downloader
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          sudo python3 -m pip install --quiet --break-system-packages beautifulsoup4
+          cat > "$RUNNER_TEMP/bins/fetch_apkmirror.py" <<'PY'
+          import http.cookiejar
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          from bs4 import BeautifulSoup
+
+          # Usage: fetch_apkmirror.py <version> <out.apk>
+          # Same download flow as the YouTube workflow, adjusted for Gboard URLs and version names
+          SITE = "https://www.apkmirror.com"
+          UA = "Mozilla/5.0 (X11; Linux x86_64; rv:108.0) Gecko/20100101 Firefox/108.0"
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+
+          def get(url, binary=False):
+              req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+              with opener.open(req, timeout=60) as r:
+                  data = r.read()
+              return data if binary else data.decode("utf-8", "replace")
+
+
+          def soup(url):
+              return BeautifulSoup(get(url), "html.parser")
+
+
+          def find_variant(version):
+              number = version.split("-")[0].replace(".", "-")
+              base = f"{SITE}/apk/google-inc/gboard/gboard-the-google-keyboard-{number}-release"
+              # Beta and stable builds share a version number and may sit on separate pages
+              for release in (base + "/", base + "-2/", base + "-3/"):
+                  try:
+                      page = soup(release)
+                  except Exception as e:
+                      print(f"apkmirror: {release} -> {e}")
+                      continue
+                  picks = []
+                  for row in page.select("div.table-row.headerFont"):
+                      link = row.select_one("a.accent_color[href]") or row.select_one("a[href]")
+                      if not link or "-download" not in link["href"]:
+                          continue
+                      tokens = [t.strip() for t in row.get_text("\n").split("\n") if t.strip()]
+                      print("apkmirror row:", " | ".join(tokens))
+                      # Exact version name (not beta or lite) and a single APK, never a BUNDLE
+                      if version in tokens and "APK" in tokens and "BUNDLE" not in tokens:
+                          dpi = next((t for t in tokens if "dpi" in t), "")
+                          picks.append((0 if dpi in ("nodpi", "anydpi") else 1, urllib.parse.urljoin(SITE, link["href"])))
+                  if picks:
+                      return min(picks)[1]
+              sys.exit(f"apkmirror: no single APK found for {version}")
+
+
+          def main():
+              version, out = sys.argv[1:3]
+              page = soup(find_variant(version))
+              button = page.select_one("a.downloadButton[href]") or page.select_one("a.btn[href]")
+              if not button:
+                  sys.exit("apkmirror: download button not found")
+              page = soup(urllib.parse.urljoin(SITE, button["href"]))
+              final = page.select_one('a[rel="nofollow"][href*="download.php"]') or page.select_one('span > a[rel="nofollow"][href]')
+              if not final:
+                  sys.exit("apkmirror: final download link not found")
+              data = get(urllib.parse.urljoin(SITE, final["href"]), binary=True)
+              if data[:2] != b"PK":
+                  sys.exit(f"apkmirror: not a zip file ({len(data)} bytes, probably a block page)")
+              with open(out, "wb") as f:
+                  f.write(data)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Download the stock Gboard APK
+        if: steps.check.outputs.skip != 'true'
+        env:
+          APK_URL: ${{ inputs.gboard_apk_url }}
+          GPLAY_EMAIL: ${{ secrets.GPLAY_EMAIL }}
+          GPLAY_AAS_TOKEN: ${{ secrets.GPLAY_AAS_TOKEN }}
+        run: |
+          set -euo pipefail
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          APKEEP="$RUNNER_TEMP/bins/apkeep"
+          OUT="$RUNNER_TEMP/stock.apk"
+
+          # Accept only a single, official arm64 APK of the exact supported version
+          check() {
+            local apk="$1" entries badging pkg ver certs c
+            entries=$(unzip -Z1 "$apk") || { echo "::warning::Not an APK (probably a web page, not a direct link)"; return 1; }
+            grep -qx 'AndroidManifest.xml' <<< "$entries" \
+              || { echo "::warning::Need a single APK, not a bundle (apkm/xapk/apks)"; return 1; }
+            grep -q '^lib/arm64-v8a/' <<< "$entries" \
+              || { echo "::warning::APK has no arm64-v8a libraries"; return 1; }
+            badging=$("$TOOLS/aapt2" dump badging "$apk") || return 1
+            pkg=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
+            ver=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" <<< "$badging")
+            [ "$pkg" = "$PKG" ] || { echo "::warning::Wrong package: $pkg"; return 1; }
+            [ "$ver" = "$VERSION" ] || { echo "::warning::APK version is '$ver', patches need '$VERSION'"; return 1; }
+            certs=$("$TOOLS/apksigner" verify --print-certs "$apk") || return 1
+            for c in $OFFICIAL_CERTS; do
+              if grep -qi "SHA-256 digest: $c" <<< "$certs"; then echo "APK OK: $pkg $ver"; return 0; fi
+            done
+            echo "::warning::APK is not signed by Google"; return 1
+          }
+
+          try_source() { # <apkmirror|apk-pure|google-play>
+            local dir="$RUNNER_TEMP/dl-$1" f
+            mkdir -p "$dir"
+            if [ "$1" = "apkmirror" ]; then
+              python3 -I "$RUNNER_TEMP/bins/fetch_apkmirror.py" "$VERSION" "$dir/apkmirror.apk" || return 1
+            elif [ "$1" = "apk-pure" ]; then
+              "$APKEEP" -a "$PKG@$VERSION" -d apk-pure -o "acknowledge_dangers=true,arch=arm64-v8a" "$dir" || return 1
+            else
+              [ -n "$GPLAY_EMAIL" ] && [ -n "$GPLAY_AAS_TOKEN" ] || { echo "No GPLAY_EMAIL/GPLAY_AAS_TOKEN secrets, skipping"; return 1; }
+              # Play only serves its current version; check() rejects any other version
+              "$APKEEP" -a "$PKG" -d google-play -e "$GPLAY_EMAIL" -t "$GPLAY_AAS_TOKEN" -o device=px_9a "$dir" || return 1
+            fi
+            echo "Files from $1:"; find "$dir" -type f -printf '  %f (%s bytes)\n'
+            while IFS= read -r f; do
+              if check "$f"; then cp "$f" "$OUT"; return 0; fi
+            done < <(find "$dir" -type f -name '*.apk')
+            return 1
+          }
+
+          if [ -n "$APK_URL" ]; then
+            curl -fL --retry 3 -o "$OUT" "$APK_URL"
+            check "$OUT" || { echo "::error::The APK from gboard_apk_url can't be used (see the warning above)"; exit 1; }
+          else
+            gh release download -R EFForg/apkeep -p 'apkeep-x86_64-unknown-linux-gnu' -O "$APKEEP"
+            chmod +x "$APKEEP"
+            try_source apkmirror || try_source apk-pure || try_source google-play \
+              || { echo "::error::Could not download a usable Gboard $VERSION APK. Set the gboard_apk_url input."; exit 1; }
+          fi
+
+      - name: Write the original-signature script
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          cat > "$RUNNER_TEMP/bins/keep_original_signature.py" <<'PY'
+          #!/usr/bin/env python3
+          """Copy the APK Signing Block (v2/v3) from a stock APK into a patched, unsigned APK.
+
+          usage: keep_original_signature.py <stock.apk|.apkm|.xapk|.apks> <patched-unsigned.apk> <out.apk>
+          """
+          import io
+          import struct
+          import sys
+          import zipfile
+
+          MAGIC = b"APK Sig Block 42"
+
+
+          def locate(d):
+              eocd = d.rfind(b"PK\x05\x06", max(0, len(d) - 65557))
+              if eocd < 0:
+                  sys.exit("not a zip file")
+              cd = struct.unpack_from("<I", d, eocd + 16)[0]
+              z64 = None
+              if cd == 0xFFFFFFFF:
+                  loc = d.rfind(b"PK\x06\x07", 0, eocd)
+                  z64 = struct.unpack_from("<Q", d, loc + 8)[0]
+                  cd = struct.unpack_from("<Q", d, z64 + 48)[0]
+              start = cd
+              if d[cd - 16:cd] == MAGIC:
+                  size = struct.unpack_from("<Q", d, cd - 24)[0]
+                  start = cd - size - 8
+              return start, cd, eocd, z64
+
+
+          def base_apk(path):
+              d = open(path, "rb").read()
+              if path.endswith(".apk"):
+                  return d
+              with zipfile.ZipFile(io.BytesIO(d)) as z:
+                  apks = [i for i in z.infolist() if i.filename.endswith(".apk")]
+                  base = [i for i in apks if i.filename.split("/")[-1] == "base.apk"]
+                  main = base[0] if base else max(apks, key=lambda i: i.file_size)
+                  return z.read(main)
+
+
+          def main():
+              stock, patched, out = sys.argv[1:4]
+              s = base_apk(stock)
+              s_start, s_cd, _, _ = locate(s)
+              if s_start == s_cd:
+                  sys.exit("stock APK has no v2/v3 signing block")
+              block = s[s_start:s_cd]
+
+              p = open(patched, "rb").read()
+              p_start, p_cd, _, _ = locate(p)
+              p = p[:p_start] + p[p_cd:]          # drop an existing block, if any
+              _, cd, eocd, z64 = locate(p)
+
+              new = bytearray(p[:cd] + block + p[cd:])
+              shift = len(block)
+              new_cd = cd + shift
+              struct.pack_into("<I", new, eocd + shift + 16, min(new_cd, 0xFFFFFFFF))
+              if z64 is not None:
+                  struct.pack_into("<Q", new, z64 + shift + 48, new_cd)
+                  loc = bytes(new).rfind(b"PK\x06\x07", 0, eocd + shift)
+                  struct.pack_into("<Q", new, loc + 8, z64 + shift)
+
+              open(out, "wb").write(new)
+              print(f"signing block copied ({len(block)} bytes) -> {out}")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Patch Gboard (root)
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          export MORPHE_DATA_DIR="$RUNNER_TEMP/morphe-data"
+          mkdir -p "$MORPHE_DATA_DIR"
+          STOCK="$RUNNER_TEMP/stock.apk"
+          PATCHED="$RUNNER_TEMP/unsigned.apk"
+          FINAL="$RUNNER_TEMP/out/$APK_NAME"
+
+          # -d "Package Rename": keep the official package name. Unsigned, then Google's signing block is restored
+          java -jar "$RUNNER_TEMP/bins/morphe.jar" patch -p "$RUNNER_TEMP/bins/patches.mpp" \
+            -r "$RUNNER_TEMP/result.json" -d "Package Rename" --unsigned -o "$PATCHED" "$STOCK"
+
+          # --unsigned also skips zip alignment, so align before restoring the signing block
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          "$TOOLS/zipalign" -f -P 16 4 "$PATCHED" "$PATCHED.aligned" 2>/dev/null \
+            || "$TOOLS/zipalign" -f -p 4 "$PATCHED" "$PATCHED.aligned"
+          python3 -I "$RUNNER_TEMP/bins/keep_original_signature.py" "$STOCK" "$PATCHED.aligned" "$FINAL"
+          "$TOOLS/zipalign" -c 4 "$FINAL" || { echo "::error::Patched Gboard is not aligned"; exit 1; }
+          GOT_PKG=$("$TOOLS/aapt2" dump badging "$FINAL" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          [ "$GOT_PKG" = "$PKG" ] || { echo "::error::Wrong package: $GOT_PKG"; exit 1; }
+          sha256sum "$FINAL"
+
+      - name: Write release notes for Gboard
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          {
+            echo "### Gboard $VERSION"
+            echo "Package: \`$PKG\`"
+            echo "Patches $PATCH_TAG by [jasonwu1994](https://github.com/$PATCH_REPO), build by Yudharn."
+            echo "Settings entry: **$PAGE_TITLE**"
+            echo "Original Google signature (CorePatch needed)."
+          } > "$RUNNER_TEMP/out/gboard.md"
+          echo "built" > "$RUNNER_TEMP/out/gboard.status"
+
+      - name: Upload Gboard
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk-gboard
+          path: ${{ runner.temp }}/out/
+          retention-days: 3
+
   release:
-    needs: [plan, build]
+    needs: [plan, build, gboard]
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     env:
@@ -891,8 +1310,8 @@ jobs:
           fi
 
           # An app that wasn't built this run (not selected, or its build failed)
-          # is carried over from the latest release so the release always has both.
-          for pat in 'YouTube-[0-9]*' 'YouTube-Music-*'; do
+          # is carried over from the latest release so the release always has all of them.
+          for pat in 'YouTube-[0-9]*' 'YouTube-Music-*' 'Gboard-*-ROOT'; do
             if ! compgen -G "$pat.apk" >/dev/null; then
               gh release download -R "$RELEASE_REPO" -p "$pat.apk" -D . 2>/dev/null \
                 && echo "Carried over $pat from the latest release" \
@@ -903,27 +1322,31 @@ jobs:
           YT=$(compgen -G 'YouTube-[0-9]*.apk' | head -n1 | sed -E 's/^YouTube-([^-]+)-.*/\1/' || true)
           YTM=$(compgen -G 'YouTube-Music-*.apk' | head -n1 | sed -E 's/^YouTube-Music-([^-]+)-.*/\1/' || true)
 
+          GB=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 | sed -E 's/^Gboard-([^-]+)-.*/\1/' || true)
+          GBP=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 | sed -E 's/.*-Morphe-(.+)-ROOT\.apk$/\1/' || true)
+
           TAG="morphe-${PATCH_TAG}"
           TITLE=""
           if [ -n "$YT" ]; then TAG="$TAG-yt-$YT"; TITLE="YouTube $YT"; fi
           if [ -n "$YTM" ]; then TAG="$TAG-ytm-$YTM"; TITLE="${TITLE:+$TITLE & }YouTube Music $YTM"; fi
+          if [ -n "$GB" ]; then TAG="$TAG-gb-$GB-p$GBP"; TITLE="${TITLE:+$TITLE & }Gboard $GB"; fi
           TITLE="$TITLE · Morphe $PATCH_TAG (Root)"
 
           {
-            echo "**Morphe patches** $PATCH_TAG · CLI $CLI_TAG"
+            echo "**Morphe patches (YouTube apps)** $PATCH_TAG · CLI $CLI_TAG"
             echo
-            echo "Settings entry: **$SETTINGS_TITLE**"
+            echo "YouTube apps settings entry: **$SETTINGS_TITLE**"
             echo
-            echo "Root builds without MicroG. \`GmsCore support\` and \`Custom branding\` are disabled, so the package name, icon and app name stay original."
+            echo "Root builds. YouTube apps are without MicroG: \`GmsCore support\` and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled. Package names stay original."
             if [ "${SIGNATURE}" = "original" ]; then
               echo "The APKs carry the original Google signature, so your account stays signed in across updates. Signature/digest verification has to be disabled on the device (CorePatch or similar)."
             else
               echo "Signed with a custom keystore. Install over the stock apps with signature verification disabled."
             fi
             echo
-            echo "Native libs: ${STRIPLIBS:-all architectures}"
-            for id in youtube music; do
-              name="YouTube"; [ "$id" = "music" ] && name="YouTube Music"
+            echo "Native libs (YouTube apps): ${STRIPLIBS:-all architectures}"
+            for id in youtube music gboard; do
+              case "$id" in youtube) name="YouTube" ;; music) name="YouTube Music" ;; *) name="Gboard" ;; esac
               [ -f "$id.md" ] && { echo; cat "$id.md"; }
               if [ -f "$id.status" ] && [ "$(cat "$id.status")" = "reused" ]; then
                 echo; echo "_${name}: unchanged since the previous release._"
