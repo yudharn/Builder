@@ -1,4 +1,4 @@
-name: Morphe Gboard (Root / Non-Root)
+name: Morphe Gboard (Root / Non-Root / Both)
 
 on:
   workflow_dispatch:
@@ -6,8 +6,8 @@ on:
       mode:
         description: "nonroot = renamed package, installs beside stock Gboard. root = original package and signature, needs CorePatch"
         type: choice
-        options: [nonroot, root]
-        default: nonroot
+        options: [both, nonroot, root]
+        default: both
       apk_url:
         description: "Direct link to a stock Gboard APK (empty = try APKMirror, APKPure, then Google Play)"
         type: string
@@ -27,7 +27,9 @@ concurrency:
 env:
   PKG: com.google.android.inputmethod.latin
   PATCH_REPO: jasonwu1994/Gboard-patches
-  MODE: ${{ inputs.mode }}
+  WANTED_MODE: ${{ inputs.mode }}
+  # Title of the menu entry in Gboard settings and of the patches page
+  PAGE_TITLE: "Patches - Build By Yudharn"
   # Official Gboard signing certificates (SHA-256), taken from the patch source
   OFFICIAL_CERTS: "7ce83c1b71f3d572fed04c8d40c5cb10ff75e6d87d9df6fbd53f0468c2905053 f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83"
   GH_TOKEN: ${{ github.token }}
@@ -70,12 +72,12 @@ jobs:
             '.patches[].compatiblePackages[$p]? // empty | .[]' \
             "$RUNNER_TEMP/patches-list.json" | sort -uV | tail -n1)
           [ -n "$VERSION" ] || { echo "::error::No Gboard version found in patches-list.json"; exit 1; }
-          TAG="gboard-${VERSION}-patch-${PATCH_TAG}-${MODE}"
+          TAG="gboard-${VERSION}-patch-${PATCH_TAG}"
           {
             echo "PATCH_TAG=$PATCH_TAG"
             echo "VERSION=$VERSION"
             echo "TAG=$TAG"
-            echo "APK_NAME=Gboard-${VERSION}-Morphe-${PATCH_TAG}-${MODE^^}.apk"
+            echo "APK_BASE=Gboard-${VERSION}-Morphe-${PATCH_TAG}"
           } >> "$GITHUB_ENV"
           echo "Patches $PATCH_TAG -> Gboard $VERSION"
 
@@ -85,10 +87,28 @@ jobs:
           GH_TOKEN: ${{ secrets.MORPHE_PAT }}
           FORCE: ${{ inputs.force_build }}
         run: |
-          if [ "$FORCE" != "true" ] && gh release view "$TAG" -R "$RELEASE_REPO" >/dev/null 2>&1; then
-            echo "::notice::Release $TAG already exists, skipping the build."
+          set -euo pipefail
+          case "$WANTED_MODE" in
+            both) WANTED="nonroot root" ;;
+            *)    WANTED="$WANTED_MODE" ;;
+          esac
+          HAVE=""
+          if gh release view "$TAG" -R "$RELEASE_REPO" >/dev/null 2>&1; then
+            HAVE=$(gh release view "$TAG" -R "$RELEASE_REPO" --json assets --jq '.assets[].name')
+          fi
+          # Build only what the release does not have yet (or everything with force_build)
+          BUILD=""
+          for m in $WANTED; do
+            if [ "$FORCE" = "true" ] || ! grep -qxF "$APK_BASE-${m^^}.apk" <<< "$HAVE"; then
+              BUILD="${BUILD:+$BUILD }$m"
+            fi
+          done
+          echo "BUILD_MODES=$BUILD" >> "$GITHUB_ENV"
+          if [ -z "$BUILD" ]; then
+            echo "::notice::Release $TAG already has the requested APKs, skipping the build."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
+            echo "Building: $BUILD"
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -99,6 +119,99 @@ jobs:
           cd "$RUNNER_TEMP/bins"
           gh release download -R MorpheApp/morphe-desktop -p '*-all.jar' -O morphe.jar
           gh release download "$PATCH_TAG" -R "$PATCH_REPO" -p '*.mpp' -O patches.mpp
+
+      - name: Set the patches title
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq smali
+          cat > "$RUNNER_TEMP/bins/set_page_title.py" <<'PY'
+          import os
+          import re
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+
+          # Usage: set_page_title.py <patches.mpp> <new title>
+          # Renames "Patches": the page title (extension DEX) and the Gboard settings entry (patch class)
+          ENTRY = "extensions/gboard-patches.rve"
+          MENU_CLASS = "dev/jason/gboardpatches/patches/gboard/shared/GboardPatchesSettingsPatchKt.class"
+          FOLDER = "dev/jason/gboardpatches/extension/settings"
+          FILES = ("GboardSettingsTextCatalog.smali", "GboardPatchesSettingsActivity.smali")
+          # Only string constants that are exactly "Patches"
+          PATTERN = re.compile(r'^(\s*(?:const-string(?:/jumbo)? \w+,|\.field .*TOOLBAR_TITLE_PATCHES:Ljava/lang/String; =) )"Patches"$', re.M)
+
+
+          def set_menu_title(data, title):
+              # Rewrite the "Patches" constant in a Java class file. Constant pool entries are
+              # referenced by index, so the new text may have a different length.
+              count = struct.unpack_from(">H", data, 8)[0]
+              out, pos, i, found = bytearray(data[:10]), 10, 1, 0
+              sizes = {3: 5, 4: 5, 5: 9, 6: 9, 7: 3, 8: 3, 9: 5, 10: 5, 11: 5, 12: 5, 15: 4, 16: 3, 17: 5, 18: 5, 19: 3, 20: 3}
+              while i < count:
+                  tag = data[pos]
+                  if tag == 1:
+                      size = 3 + struct.unpack_from(">H", data, pos + 1)[0]
+                      if data[pos + 3:pos + size] == b"Patches":
+                          new = title.encode("ascii")
+                          out += struct.pack(">BH", 1, len(new)) + new
+                          found += 1
+                      else:
+                          out += data[pos:pos + size]
+                  else:
+                      size = sizes[tag]
+                      out += data[pos:pos + size]
+                  pos += size
+                  i += 2 if tag in (5, 6) else 1  # long and double take two slots
+              if found != 1:
+                  sys.exit('"Patches" not found in the settings entry class, the patches layout changed')
+              return bytes(out) + data[pos:]
+
+
+          def main():
+              mpp, title = sys.argv[1], sys.argv[2]
+              if not re.fullmatch(r"[A-Za-z0-9 ._()|-]{1,40}", title):
+                  sys.exit("title: use 1-40 letters, digits, spaces or . _ ( ) | -")
+              work = tempfile.mkdtemp()
+              dex, new_dex, tree = (os.path.join(work, n) for n in ("in.dex", "out.dex", "smali"))
+              with zipfile.ZipFile(mpp) as z, open(dex, "wb") as f:
+                  f.write(z.read(ENTRY))
+              subprocess.run(["baksmali", "d", "--api", "26", dex, "-o", tree], check=True)
+              total = 0
+              for name in FILES:
+                  path = os.path.join(tree, FOLDER, name)
+                  with open(path, encoding="utf-8") as f:
+                      text, n = PATTERN.subn(lambda m: m.group(1) + '"' + title + '"', f.read())
+                  if not n:
+                      sys.exit(f'"Patches" not found in {name}, the patches layout changed')
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(text)
+                  total += n
+              subprocess.run(["smali", "a", "--api", "26", tree, "-o", new_dex], check=True)
+              tmp = mpp + ".tmp"
+              menu_done = False
+              with zipfile.ZipFile(mpp) as src, zipfile.ZipFile(tmp, "w") as dst, open(new_dex, "rb") as f:
+                  for info in src.infolist():
+                      data = f.read() if info.filename == ENTRY else src.read(info)
+                      if info.filename == MENU_CLASS:
+                          data = set_menu_title(data, title)
+                          menu_done = True
+                      dst.writestr(info, data, compress_type=info.compress_type)
+              if not menu_done:
+                  sys.exit("settings entry class not found, the patches layout changed")
+              os.replace(tmp, mpp)
+              shutil.rmtree(work)
+              print(f"title set to: {title} (page: {total} strings, settings entry: 1)")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 -I "$RUNNER_TEMP/bins/set_page_title.py" "$RUNNER_TEMP/bins/patches.mpp" "$PAGE_TITLE"
 
       - name: Write the APKMirror downloader
         if: steps.check.outputs.skip != 'true'
@@ -239,7 +352,7 @@ jobs:
           fi
 
       - name: Write the original-signature script
-        if: steps.check.outputs.skip != 'true' && env.MODE == 'root'
+        if: steps.check.outputs.skip != 'true'
         run: |
           cat > "$RUNNER_TEMP/bins/keep_original_signature.py" <<'PY'
           #!/usr/bin/env python3
@@ -324,71 +437,4 @@ jobs:
           set -euo pipefail
           export MORPHE_DATA_DIR="$RUNNER_TEMP/morphe-data"
           mkdir -p "$MORPHE_DATA_DIR" "$RUNNER_TEMP/out"
-          STOCK="$RUNNER_TEMP/stock.apk"
-          FINAL="$RUNNER_TEMP/out/$APK_NAME"
-          ARGS=(patch -p "$RUNNER_TEMP/bins/patches.mpp" -r "$RUNNER_TEMP/result.json")
-
-          if [ "$MODE" = "root" ]; then
-            # Keep the official package name; build unsigned, then restore Google's signing block
-            PATCHED="$RUNNER_TEMP/unsigned.apk"
-            ARGS+=(-d "Package Rename" --unsigned -o "$PATCHED")
-          else
-            ARGS+=(-o "$FINAL")
-            if [ -n "$KEYSTORE_BASE64" ]; then
-              echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/morphe.keystore"
-              ARGS+=(--keystore "$RUNNER_TEMP/morphe.keystore")
-              ENTRY_PW="${KEYSTORE_ENTRY_PASSWORD:-$KEYSTORE_PASSWORD}"
-              if [ -n "$KEYSTORE_PASSWORD" ]; then ARGS+=(--keystore-password "$KEYSTORE_PASSWORD"); fi
-              if [ -n "$KEYSTORE_ALIAS" ]; then ARGS+=(--keystore-entry-alias "$KEYSTORE_ALIAS"); fi
-              if [ -n "$ENTRY_PW" ]; then ARGS+=(--keystore-entry-password "$ENTRY_PW"); fi
-              echo "Using the keystore from secrets."
-            else
-              echo "::warning::KEYSTORE_BASE64 is not set: signing with a random key. Uninstall the previous patched Gboard before installing this build."
-            fi
-          fi
-
-          java -jar "$RUNNER_TEMP/bins/morphe.jar" "${ARGS[@]}" "$STOCK"
-
-          if [ "$MODE" = "root" ]; then
-            # --unsigned also skips zip alignment, so align before restoring the signing block
-            TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
-            "$TOOLS/zipalign" -f -P 16 4 "$PATCHED" "$PATCHED.aligned" 2>/dev/null \
-              || "$TOOLS/zipalign" -f -p 4 "$PATCHED" "$PATCHED.aligned"
-            python3 -I "$RUNNER_TEMP/bins/keep_original_signature.py" "$STOCK" "$PATCHED.aligned" "$FINAL"
-            "$TOOLS/zipalign" -c 4 "$FINAL" || { echo "::error::Patched APK is not aligned"; exit 1; }
-            GOT_PKG=$("$TOOLS/aapt2" dump badging "$FINAL" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
-            [ "$GOT_PKG" = "$PKG" ] || { echo "::error::Root build has the wrong package: $GOT_PKG"; exit 1; }
-          fi
-          [ -f "$FINAL" ] || { echo "::error::Patched APK not found"; exit 1; }
-
-      # --latest=false: the YouTube workflow reads the "latest" release of this repo,
-      # so a Gboard release must never take that spot
-      - name: Publish to Releases
-        if: steps.check.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.MORPHE_PAT }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/out"
-          {
-            echo "Gboard \`$VERSION\` + Morphe patches \`$PATCH_TAG\` ($MODE, arm64-v8a)"
-            echo
-            if [ "$MODE" = "root" ]; then
-              echo "Original package name and Google signing block. Requires root with CorePatch (signature/digest verification disabled). Replaces the stock Gboard."
-            else
-              echo "Installs alongside the stock Gboard (app name: GboardWu)."
-            fi
-            echo
-            echo "SHA-256:"
-            echo '```'
-            sha256sum "$APK_NAME"
-            echo '```'
-          } > "$RUNNER_TEMP/notes.md"
-          if gh release view "$TAG" -R "$RELEASE_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK_NAME" -R "$RELEASE_REPO" --clobber
-            gh release edit "$TAG" -R "$RELEASE_REPO" --notes-file "$RUNNER_TEMP/notes.md"
-          else
-            gh release create "$TAG" "$APK_NAME" -R "$RELEASE_REPO" --latest=false \
-              --title "Gboard $VERSION · Morphe $PATCH_TAG (${MODE^^})" --notes-file "$RUNNER_TEMP/notes.md"
-          fi
-          
+          STOCK="
