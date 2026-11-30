@@ -77,7 +77,7 @@ env:
   SIGNATURE: ${{ inputs.signature || 'original' }}
   GH_TOKEN: ${{ github.token }}
   # Releases are published here (needs the MORPHE_PAT secret, see README)
-  RELEASE_REPO: yudharn/YouTube-Morphe
+  RELEASE_REPO: yudharn/YouTube-Patched
   # Name of the Morphe entry in the app settings
   SETTINGS_TITLE: "Morphe (Patch By Yudharn)"
 
@@ -677,6 +677,372 @@ jobs:
           print(f"{path}: libs per arch {dict(per) or 'none'}; missing: {', '.join(missing) or 'none'}; seen: {dict(abis) or 'none'}")
           sys.exit(1 if missing else 0)
           PY
+
+      - name: Hook the in-app update check
+        run: |
+          set -euo pipefail
+          # Morphe shows a "patches update notice" on app start. Its entry point is rewired to
+          # YudharnUpdateCheck, which checks the latest release of $RELEASE_REPO instead and
+          # offers the new APK (download in the app, or open the release page).
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq smali >/dev/null
+          PLATFORM=$(find "$ANDROID_HOME/platforms" -mindepth 1 -maxdepth 1 -name 'android-*' | sort -V | tail -n1)
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          SRC=upd/src/app/morphe/extension/shared/patches
+          mkdir -p "$SRC" upd/classes
+
+          cat > "$SRC/YudharnUpdateCheck.java" <<'JAVA'
+          package app.morphe.extension.shared.patches;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.DownloadManager;
+          import android.content.Context;
+          import android.content.DialogInterface;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Environment;
+          import android.util.Log;
+          import android.widget.Toast;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /**
+           * On app start, checks the latest GitHub release of the build repo and offers the new APK
+           * when it holds a newer build of this app (newer app version, or the same app version built
+           * with newer patches).
+           */
+          public final class YudharnUpdateCheck {
+              private static final String TAG = "YudharnUpdateCheck";
+              /** Replaced at build time with the release repo, e.g. "yudharn/YouTube-Patched". */
+              private static final String REPO = "@RELEASE_REPO@";
+              private static final String PREFS = "yudharn_update_check";
+              private static final String PREF_SKIPPED = "skipped_tag";
+
+              private static volatile boolean checked;
+
+              private YudharnUpdateCheck() {
+              }
+
+              /** Called from the app's main activity on start (replaces Morphe's patches update notice). */
+              public static void check(final Activity activity) {
+                  try {
+                      if (checked) return;
+                      checked = true;
+
+                      final String pkg = activity.getPackageName();
+                      final String key;
+                      final String assetPattern;
+                      final String appName;
+                      if ("com.google.android.youtube".equals(pkg)) {
+                          key = "yt";
+                          assetPattern = "^YouTube-[0-9].*\\.apk$";
+                          appName = "YouTube";
+                      } else if ("com.google.android.apps.youtube.music".equals(pkg)) {
+                          key = "ytm";
+                          assetPattern = "^YouTube-Music-.*\\.apk$";
+                          appName = "YouTube Music";
+                      } else {
+                          return;
+                      }
+
+                      new Thread(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  final Update update = fetch(activity, key, assetPattern, appName);
+                                  if (update == null) return;
+                                  activity.runOnUiThread(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          showDialog(activity, update);
+                                      }
+                                  });
+                              } catch (Throwable t) {
+                                  Log.w(TAG, "Update check failed", t);
+                              }
+                          }
+                      }, TAG).start();
+                  } catch (Throwable t) {
+                      Log.w(TAG, "Update check failed", t);
+                  }
+              }
+
+              private static final class Update {
+                  String appName;
+                  String tag;
+                  String releaseUrl;
+                  String assetName;
+                  String assetUrl;
+                  long assetSize;
+                  String remoteVersion;
+                  String installedVersion;
+                  String remotePatches;
+                  String installedPatches;
+              }
+
+              private static Update fetch(Context context, String key, String assetPattern, String appName) throws Exception {
+                  HttpURLConnection c = (HttpURLConnection) new URL(
+                          "https://api.github.com/repos/" + REPO + "/releases/latest").openConnection();
+                  c.setConnectTimeout(8000);
+                  c.setReadTimeout(15000);
+                  c.setRequestProperty("Accept", "application/vnd.github+json");
+                  c.setRequestProperty("User-Agent", "YouTube-Patched-update-check");
+                  String body;
+                  try {
+                      if (c.getResponseCode() != 200) {
+                          Log.i(TAG, "GitHub answered " + c.getResponseCode());
+                          return null;
+                      }
+                      body = read(c.getInputStream());
+                  } finally {
+                      c.disconnect();
+                  }
+
+                  JSONObject release = new JSONObject(body);
+                  Update u = new Update();
+                  u.appName = appName;
+                  u.tag = release.optString("tag_name", "");
+                  u.releaseUrl = release.optString("html_url", "https://github.com/" + REPO + "/releases/latest");
+
+                  // Tag: morphe-v<patches>-yt-<version>-ytm-<version>[-gb-...]
+                  Matcher v = Pattern.compile("-" + key + "-([0-9.]+[0-9])").matcher(u.tag);
+                  Matcher p = Pattern.compile("^morphe-v(.+?)-yt-").matcher(u.tag);
+                  if (!v.find()) return null;
+                  u.remoteVersion = v.group(1);
+                  u.remotePatches = p.find() ? p.group(1) : "";
+
+                  if (u.tag.equals(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PREF_SKIPPED, ""))) {
+                      return null;
+                  }
+
+                  u.installedVersion = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+                  u.installedPatches = installedPatchesVersion();
+
+                  int app = compareNumbers(u.remoteVersion, u.installedVersion);
+                  boolean newer = app > 0
+                          || (app == 0 && !u.remotePatches.isEmpty() && !u.installedPatches.isEmpty()
+                          && comparePatches(u.remotePatches, u.installedPatches) > 0);
+                  if (!newer) return null;
+
+                  JSONArray assets = release.optJSONArray("assets");
+                  Pattern wanted = Pattern.compile(assetPattern);
+                  for (int i = 0; assets != null && i < assets.length(); i++) {
+                      JSONObject a = assets.getJSONObject(i);
+                      String name = a.optString("name");
+                      if (wanted.matcher(name).find()) {
+                          u.assetName = name;
+                          u.assetUrl = a.optString("browser_download_url");
+                          u.assetSize = a.optLong("size");
+                          break;
+                      }
+                  }
+                  return u;
+              }
+
+              private static String installedPatchesVersion() {
+                  try {
+                      Object v = Class.forName("app.morphe.extension.shared.Utils")
+                              .getMethod("getPatchesReleaseVersion").invoke(null);
+                      return v == null ? "" : stripV(v.toString());
+                  } catch (Throwable t) {
+                      return "";
+                  }
+              }
+
+              private static void showDialog(final Activity activity, final Update u) {
+                  if (activity.isFinishing()) return;
+
+                  StringBuilder msg = new StringBuilder();
+                  msg.append("A new build of ").append(u.appName).append(" is available.\n\n")
+                          .append("New: ").append(u.remoteVersion);
+                  if (!u.remotePatches.isEmpty()) msg.append(" (patches ").append(u.remotePatches).append(")");
+                  msg.append("\nInstalled: ").append(u.installedVersion);
+                  if (!u.installedPatches.isEmpty()) msg.append(" (patches ").append(u.installedPatches).append(")");
+                  if (u.assetSize > 0) msg.append("\n\nDownload size: ").append(u.assetSize / (1024 * 1024)).append(" MB");
+
+                  AlertDialog.Builder b = new AlertDialog.Builder(activity)
+                          .setTitle("Update available")
+                          .setMessage(msg.toString())
+                          .setNegativeButton("Later", null)
+                          .setNeutralButton("Skip this version", new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface d, int w) {
+                                  activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                                          .edit().putString(PREF_SKIPPED, u.tag).apply();
+                              }
+                          })
+                          .setPositiveButton(u.assetUrl != null ? "Download" : "Open release", new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface d, int w) {
+                                  if (u.assetUrl != null) {
+                                      download(activity, u);
+                                  } else {
+                                      open(activity, u.releaseUrl);
+                                  }
+                              }
+                          });
+                  b.show();
+              }
+
+              /** Downloads with the system download manager: one stream, with a notification that opens the installer. */
+              private static void download(Activity activity, Update u) {
+                  try {
+                      DownloadManager dm = (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
+                      DownloadManager.Request r = new DownloadManager.Request(Uri.parse(u.assetUrl))
+                              .setTitle(u.assetName)
+                              .setDescription(u.appName + " update")
+                              .setMimeType("application/vnd.android.package-archive")
+                              .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                              .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, u.assetName);
+                      dm.enqueue(r);
+                      Toast.makeText(activity, "Downloading " + u.assetName + ". Tap the notification when it's done to install.",
+                              Toast.LENGTH_LONG).show();
+                  } catch (Throwable t) {
+                      Log.w(TAG, "Download manager failed, opening the browser", t);
+                      open(activity, u.assetUrl);
+                  }
+              }
+
+              private static void open(Activity activity, String url) {
+                  try {
+                      activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Throwable t) {
+                      Log.w(TAG, "Cannot open " + url, t);
+                  }
+              }
+
+              private static String read(InputStream in) throws Exception {
+                  try {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      return out.toString("UTF-8");
+                  } finally {
+                      in.close();
+                  }
+              }
+
+              private static String stripV(String s) {
+                  return s.startsWith("v") ? s.substring(1) : s;
+              }
+
+              /** Compares dotted numbers such as "21.47.483". */
+              static int compareNumbers(String a, String b) {
+                  String[] x = a.split("[^0-9]+");
+                  String[] y = b.split("[^0-9]+");
+                  for (int i = 0; i < Math.max(x.length, y.length); i++) {
+                      long p = i < x.length && !x[i].isEmpty() ? Long.parseLong(x[i]) : 0;
+                      long q = i < y.length && !y[i].isEmpty() ? Long.parseLong(y[i]) : 0;
+                      if (p != q) return p < q ? -1 : 1;
+                  }
+                  return 0;
+              }
+
+              /** Compares patch versions: "2.5.0" is newer than "2.5.0-dev.9", which is newer than "2.5.0-dev.5". */
+              static int comparePatches(String a, String b) {
+                  a = stripV(a);
+                  b = stripV(b);
+                  String[] x = a.split("-dev\\.", 2);
+                  String[] y = b.split("-dev\\.", 2);
+                  int base = compareNumbers(x[0], y[0]);
+                  if (base != 0) return base;
+                  if (x.length == 1 && y.length == 1) return 0;
+                  if (x.length == 1) return 1;
+                  if (y.length == 1) return -1;
+                  return compareNumbers(x[1], y[1]);
+              }
+          }
+          JAVA
+          sed -i "s#@RELEASE_REPO@#$RELEASE_REPO#" "$SRC/YudharnUpdateCheck.java"
+
+          javac --release 8 -nowarn -cp "$PLATFORM/android.jar" -d upd/classes "$SRC/YudharnUpdateCheck.java"
+          mapfile -t CLASSES < <(find upd/classes -name '*.class')
+          "$TOOLS/d8" --release --min-api 26 --lib "$PLATFORM/android.jar" --output upd "${CLASSES[@]}"
+
+          cat > bins/hook_update_check.py <<'PY'
+          #!/usr/bin/env python3
+          """Point Morphe's startup "patches update notice" at our own update check.
+
+          Adds the classes of <check.dex> to every extension in the .mpp that holds
+          PatchesUpdateNoticePatch, and makes PatchesUpdateNoticePatch.showNoticeIfNeeded(Activity)
+          call YudharnUpdateCheck.check(Activity) instead. Needs baksmali and smali on PATH.
+
+          usage: hook_update_check.py <patches.mpp> <check.dex>
+          """
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+
+          NOTICE = b"Lapp/morphe/extension/shared/patches/PatchesUpdateNoticePatch;"
+          SMALI = "app/morphe/extension/shared/patches/PatchesUpdateNoticePatch.smali"
+          METHOD = re.compile(
+              r"\.method public static showNoticeIfNeeded\(Landroid/app/Activity;\)V\n.*?\n\.end method", re.S)
+          NEW_METHOD = """.method public static showNoticeIfNeeded(Landroid/app/Activity;)V
+              .registers 1
+
+              invoke-static {p0}, Lapp/morphe/extension/shared/patches/YudharnUpdateCheck;->check(Landroid/app/Activity;)V
+
+              return-void
+          .end method"""
+
+
+          def hook(dex_bytes, check_dex, work):
+              src, tree, out = (os.path.join(work, n) for n in ("in.dex", "smali", "out.dex"))
+              with open(src, "wb") as f:
+                  f.write(dex_bytes)
+              subprocess.run(["baksmali", "d", "--api", "26", src, "-o", tree], check=True)
+              subprocess.run(["baksmali", "d", "--api", "26", check_dex, "-o", tree], check=True)
+              path = os.path.join(tree, SMALI)
+              with open(path, encoding="utf-8") as f:
+                  text, n = METHOD.subn(NEW_METHOD, f.read())
+              if n != 1:
+                  sys.exit("showNoticeIfNeeded(Activity) not found, the patches layout changed")
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(text)
+              subprocess.run(["smali", "a", "--api", "26", tree, "-o", out], check=True)
+              with open(out, "rb") as f:
+                  return f.read()
+
+
+          def main():
+              mpp, check_dex = sys.argv[1], sys.argv[2]
+              tmp = mpp + ".tmp"
+              hooked = []
+              with zipfile.ZipFile(mpp) as src, zipfile.ZipFile(tmp, "w") as dst:
+                  for info in src.infolist():
+                      data = src.read(info)
+                      if info.filename.endswith(".mpe") and NOTICE in data:
+                          work = tempfile.mkdtemp()
+                          data = hook(data, check_dex, work)
+                          shutil.rmtree(work)
+                          hooked.append(info.filename)
+                      dst.writestr(info, data, compress_type=info.compress_type)
+              if not hooked:
+                  os.remove(tmp)
+                  sys.exit("PatchesUpdateNoticePatch not found in any extension, the patches layout changed")
+              os.replace(tmp, mpp)
+              print("update check hooked into: " + ", ".join(hooked))
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 -I bins/hook_update_check.py bins/patches.mpp upd/classes.dex
 
       - name: Find supported ${{ matrix.app }} versions
         run: |
@@ -1336,6 +1702,8 @@ jobs:
             echo "**Morphe patches (YouTube apps)** $PATCH_TAG · CLI $CLI_TAG"
             echo
             echo "YouTube apps settings entry: **$SETTINGS_TITLE**"
+            echo
+            echo "YouTube and YouTube Music check this repo on start and offer the new build when there is one."
             echo
             echo "Root builds. YouTube apps are without MicroG: \`GmsCore support\` and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled. Package names stay original."
             if [ "${SIGNATURE}" = "original" ]; then
