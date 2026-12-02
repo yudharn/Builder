@@ -733,17 +733,29 @@ jobs:
               private static final String REPO = "@RELEASE_REPO@";
               private static final String PREFS = "yudharn_update_check";
               private static final String PREF_SKIPPED = "skipped_tag";
+              private static final String PREF_LAST_CHECK = "last_check";
+              /** At most one GitHub request per this interval, however often the app is opened. */
+              private static final long CHECK_INTERVAL_MS = 30 * 60 * 1000L;
 
-              private static volatile boolean checked;
+              private static volatile boolean running;
 
               private YudharnUpdateCheck() {
               }
 
-              /** Called from the app's main activity on start (replaces Morphe's patches update notice). */
+              /**
+               * Called from the app's main activity every time it is created (replaces Morphe's patches
+               * update notice). Checks again on every app start once CHECK_INTERVAL_MS has passed, so
+               * "Later" brings the dialog back on a later start and a newer release is always offered.
+               */
               public static void check(final Activity activity) {
                   try {
-                      if (checked) return;
-                      checked = true;
+                      if (running) return;
+                      final SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                      final long now = System.currentTimeMillis();
+                      long last = prefs.getLong(PREF_LAST_CHECK, 0);
+                      if (last > now) last = 0; // clock moved back
+                      if (now - last < CHECK_INTERVAL_MS) return;
+                      running = true;
 
                       final String pkg = activity.getPackageName();
                       final String key;
@@ -766,6 +778,7 @@ jobs:
                           public void run() {
                               try {
                                   final Update update = fetch(activity, key, assetPattern, appName);
+                                  prefs.edit().putLong(PREF_LAST_CHECK, now).apply();
                                   if (update == null) return;
                                   activity.runOnUiThread(new Runnable() {
                                       @Override
@@ -775,10 +788,13 @@ jobs:
                                   });
                               } catch (Throwable t) {
                                   Log.w(TAG, "Update check failed", t);
+                              } finally {
+                                  running = false;
                               }
                           }
                       }, TAG).start();
                   } catch (Throwable t) {
+                      running = false;
                       Log.w(TAG, "Update check failed", t);
                   }
               }
@@ -1314,8 +1330,34 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/bins"
-          gh release download -R MorpheApp/morphe-desktop -p '*-all.jar' -O morphe.jar
           gh release download "$PATCH_TAG" -R "$PATCH_REPO" -p '*.mpp' -O patches.mpp
+
+          # Which Morphe CLI to patch with. A newer morphe-patcher inside the CLI can break patches
+          # built for an older one, so first take the newest CLI release whose morphe-patcher has the
+          # same major.minor as the one the Gboard patches were built with, then the other releases.
+          patcher_of() { # <repo> <tag>: morphe-patcher version from that tag's libs.versions.toml
+            curl -fsSL --retry 2 "https://raw.githubusercontent.com/$1/$2/gradle/libs.versions.toml" 2>/dev/null \
+              | sed -n 's/^morphe-patcher *= *"\([^"]*\)".*/\1/p' | head -n1
+          }
+          mm() { local v="${1%%-*}"; echo "${v%.*}"; }  # 2.6.0-dev.1 -> 2.6
+
+          WANT=$(patcher_of "$PATCH_REPO" "$PATCH_TAG" || true)
+          mapfile -t TAGS < <(gh api "repos/MorpheApp/morphe-desktop/releases?per_page=30" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          : > cli_order.txt
+          if [ -n "$WANT" ]; then
+            for t in "${TAGS[@]}"; do
+              HAVE=$(patcher_of MorpheApp/morphe-desktop "$t" || true)
+              if [ -n "$HAVE" ] && [ "$(mm "$HAVE")" = "$(mm "$WANT")" ]; then
+                echo "$t" >> cli_order.txt
+                echo "Gboard patches $PATCH_TAG use morphe-patcher $WANT; Morphe CLI $t has $HAVE"
+                break
+              fi
+            done
+          fi
+          printf '%s\n' "${TAGS[@]:0:4}" >> cli_order.txt
+          awk '!seen[$0]++' cli_order.txt > cli_order.tmp && mv cli_order.tmp cli_order.txt
+          echo "Morphe CLI order:"; cat cli_order.txt
 
       - name: Set the patches title
         if: steps.check.outputs.skip != 'true'
@@ -1633,9 +1675,24 @@ jobs:
           PATCHED="$RUNNER_TEMP/unsigned.apk"
           FINAL="$RUNNER_TEMP/out/$APK_NAME"
 
-          # -d "Package Rename": keep the official package name. Unsigned, then Google's signing block is restored
-          java -jar "$RUNNER_TEMP/bins/morphe.jar" patch -p "$RUNNER_TEMP/bins/patches.mpp" \
-            -r "$RUNNER_TEMP/result.json" -d "Package Rename" --unsigned -o "$PATCHED" "$STOCK"
+          # -d "Package Rename": keep the official package name. Unsigned, then Google's signing block is restored.
+          # Try each Morphe CLI from the order above until one applies every patch.
+          CLI_USED=""
+          while read -r t; do
+            echo "== Patching with Morphe CLI $t =="
+            gh release download "$t" -R MorpheApp/morphe-desktop -p '*-all.jar' \
+              -O "$RUNNER_TEMP/bins/morphe.jar" --clobber || { echo "::warning::Cannot download Morphe CLI $t"; continue; }
+            rm -f "$PATCHED"
+            if java -jar "$RUNNER_TEMP/bins/morphe.jar" patch -p "$RUNNER_TEMP/bins/patches.mpp" \
+                 -r "$RUNNER_TEMP/result.json" -d "Package Rename" --unsigned -o "$PATCHED" "$STOCK" \
+               && [ -f "$PATCHED" ]; then
+              CLI_USED="$t"; break
+            fi
+            echo "::warning::Gboard patches $PATCH_TAG failed with Morphe CLI $t, trying the next one"
+          done < "$RUNNER_TEMP/bins/cli_order.txt"
+          [ -n "$CLI_USED" ] || { echo "::error::Gboard patches $PATCH_TAG failed with every Morphe CLI tried"; exit 1; }
+          echo "Patched with Morphe CLI $CLI_USED"
+          echo "CLI_USED=$CLI_USED" >> "$GITHUB_ENV"
 
           # --unsigned also skips zip alignment, so align before restoring the signing block
           TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
@@ -1653,7 +1710,7 @@ jobs:
           {
             echo "### Gboard $VERSION"
             echo "Package: \`$PKG\`"
-            echo "Patches $PATCH_TAG by [jasonwu1994](https://github.com/$PATCH_REPO), build by Yudharn."
+            echo "Patches $PATCH_TAG by [jasonwu1994](https://github.com/$PATCH_REPO), build by Yudharn (Morphe CLI $CLI_USED)."
             echo "Settings entry: **$PAGE_TITLE**"
             echo "Original Google signature (CorePatch needed)."
           } > "$RUNNER_TEMP/out/gboard.md"
