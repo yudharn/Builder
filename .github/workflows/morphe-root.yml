@@ -79,7 +79,7 @@ env:
   # Releases are published here (needs the MORPHE_PAT secret, see README)
   RELEASE_REPO: yudharn/YouTube-Patched
   # Name of the Morphe entry in the app settings
-  SETTINGS_TITLE: "Morphe (Patch By Yudharn)"
+  SETTINGS_TITLE: "Morphe (Build By Yudharn)"
 
 jobs:
   plan:
@@ -703,7 +703,13 @@ jobs:
           import android.content.SharedPreferences;
           import android.net.Uri;
           import android.os.Environment;
+          import android.text.SpannableStringBuilder;
+          import android.text.Spanned;
+          import android.text.method.LinkMovementMethod;
+          import android.text.style.ClickableSpan;
           import android.util.Log;
+          import android.view.View;
+          import android.widget.TextView;
           import android.widget.Toast;
 
           import org.json.JSONArray;
@@ -862,17 +868,28 @@ jobs:
               private static void showDialog(final Activity activity, final Update u) {
                   if (activity.isFinishing()) return;
 
-                  StringBuilder msg = new StringBuilder();
+                  SpannableStringBuilder msg = new SpannableStringBuilder();
                   msg.append("A new build of ").append(u.appName).append(" is available.\n\n")
                           .append("New: ").append(u.remoteVersion);
                   if (!u.remotePatches.isEmpty()) msg.append(" (patches ").append(u.remotePatches).append(")");
                   msg.append("\nInstalled: ").append(u.installedVersion);
                   if (!u.installedPatches.isEmpty()) msg.append(" (patches ").append(u.installedPatches).append(")");
-                  if (u.assetSize > 0) msg.append("\n\nDownload size: ").append(u.assetSize / (1024 * 1024)).append(" MB");
+                  if (u.assetSize > 0) msg.append("\n\nDownload size: ").append(String.valueOf(u.assetSize / (1024 * 1024))).append(" MB");
+
+                  // Tappable link to the release page (changes, patch version and SHA-256 of each APK)
+                  msg.append("\n\nRelease notes: ");
+                  int start = msg.length();
+                  msg.append("github.com/").append(REPO);
+                  msg.setSpan(new ClickableSpan() {
+                      @Override
+                      public void onClick(View widget) {
+                          open(activity, u.releaseUrl);
+                      }
+                  }, start, msg.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
 
                   AlertDialog.Builder b = new AlertDialog.Builder(activity)
                           .setTitle("Update available")
-                          .setMessage(msg.toString())
+                          .setMessage(msg)
                           .setNegativeButton("Later", null)
                           .setNeutralButton("Skip this version", new DialogInterface.OnClickListener() {
                               @Override
@@ -891,7 +908,9 @@ jobs:
                                   }
                               }
                           });
-                  b.show();
+                  AlertDialog dialog = b.show();
+                  TextView message = (TextView) dialog.findViewById(android.R.id.message);
+                  if (message != null) message.setMovementMethod(LinkMovementMethod.getInstance());
               }
 
               /** Downloads with the system download manager: one stream, with a notification that opens the installer. */
