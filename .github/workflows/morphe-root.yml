@@ -681,12 +681,267 @@ jobs:
           sys.exit(1 if missing else 0)
           PY
 
+          cat > bins/add_settings_entry.py <<'PY'
+          #!/usr/bin/env python3
+          """Add "Check for updates" right below Morphe's entry in the app's own settings screen.
+
+          Morphe adds one entry (key "morphe_settings_root") to the settings of YouTube and YouTube
+          Music. It opens com.google.android.gms.common.api.GoogleApiActivity with the data
+          "morphe_settings_intent". This copies that entry in the compiled settings XML of the patched
+          APK and puts the copy right after it, with:
+            key    yudharn_check_for_updates
+            title  Check for updates
+            icon   <icon-id>, if the entry has an icon and an id is given
+            data   yudharn_check_updates  (YudharnUpdateCheck.handleSettingsIntent picks this up)
+
+          Only the XML files that hold the Morphe entry change. Run it before zipalign.
+
+          usage: add_settings_entry.py <apk> [icon-id, e.g. 0x7f081a3e]
+          exit: 0 = added, 2 = no Morphe entry found (nothing changed), 1 = error
+          """
+          import os
+          import struct
+          import sys
+          import zipfile
+
+          KEY_ROOT = "morphe_settings_root"
+          NEW_KEY = "yudharn_check_for_updates"
+          NEW_TITLE = "Check for updates"
+          NEW_DATA = "yudharn_check_updates"
+          ANDROID_NS = "http://schemas.android.com/apk/res/android"
+
+          RES_XML_TYPE = 0x0003
+          RES_STRING_POOL_TYPE = 0x0001
+          RES_XML_START_ELEMENT = 0x0102
+          RES_XML_END_ELEMENT = 0x0103
+          UTF8_FLAG = 0x100
+          SORTED_FLAG = 0x1
+          TYPE_REFERENCE = 0x01
+          TYPE_STRING = 0x03
+          NO_INDEX = 0xFFFFFFFF
+
+
+          # --- string pool -----------------------------------------------------------------------------
+
+          def _len8(data, pos):
+              n = data[pos]
+              if n & 0x80:
+                  return ((n & 0x7F) << 8) | data[pos + 1], pos + 2
+              return n, pos + 1
+
+
+          def _len16(data, pos):
+              n = struct.unpack_from("<H", data, pos)[0]
+              if n & 0x8000:
+                  return ((n & 0x7FFF) << 16) | struct.unpack_from("<H", data, pos + 2)[0], pos + 4
+              return n, pos + 2
+
+
+          class StringPool:
+              def __init__(self, chunk):
+                  (_, header_size, _, count, style_count, flags,
+                   strings_start, styles_start) = struct.unpack_from("<HHIIIIII", chunk, 0)
+                  self.utf8 = bool(flags & UTF8_FLAG)
+                  self.flags = flags & ~SORTED_FLAG  # new strings go at the end, unsorted
+                  offsets = struct.unpack_from("<%dI" % count, chunk, header_size)
+                  self.style_offsets = struct.unpack_from("<%dI" % style_count, chunk, header_size + 4 * count)
+                  self.styles = chunk[styles_start:] if style_count else b""
+                  self.strings = []
+                  for off in offsets:
+                      pos = strings_start + off
+                      if self.utf8:
+                          _, pos = _len8(chunk, pos)          # length in UTF-16 units
+                          n, pos = _len8(chunk, pos)          # length in bytes
+                          self.strings.append(chunk[pos:pos + n].decode("utf-8", "replace"))
+                      else:
+                          n, pos = _len16(chunk, pos)
+                          self.strings.append(chunk[pos:pos + 2 * n].decode("utf-16-le", "replace"))
+
+              def index(self, s):
+                  """Index of s, appended at the end if missing (existing indexes never move)."""
+                  try:
+                      return self.strings.index(s)
+                  except ValueError:
+                      self.strings.append(s)
+                      return len(self.strings) - 1
+
+              def find(self, s):
+                  try:
+                      return self.strings.index(s)
+                  except ValueError:
+                      return None
+
+              def build(self):
+                  data = bytearray()
+                  offsets = []
+                  for s in self.strings:
+                      offsets.append(len(data))
+                      if self.utf8:
+                          raw = s.encode("utf-8")
+                          for n in (len(s.encode("utf-16-le")) // 2, len(raw)):
+                              if n > 0x7F:
+                                  data += bytes([0x80 | (n >> 8), n & 0xFF])
+                              else:
+                                  data += bytes([n])
+                          data += raw + b"\0"
+                      else:
+                          raw = s.encode("utf-16-le")
+                          n = len(raw) // 2
+                          if n > 0x7FFF:
+                              data += struct.pack("<HH", 0x8000 | (n >> 16), n & 0xFFFF)
+                          else:
+                              data += struct.pack("<H", n)
+                          data += raw + b"\0\0"
+                  while len(data) % 4:
+                      data += b"\0"
+                  header_size = 28
+                  strings_start = header_size + 4 * (len(offsets) + len(self.style_offsets))
+                  styles_start = strings_start + len(data) if self.style_offsets else 0
+                  body = struct.pack("<%dI" % len(offsets), *offsets)
+                  body += struct.pack("<%dI" % len(self.style_offsets), *self.style_offsets)
+                  body += bytes(data) + self.styles
+                  size = header_size + len(body)
+                  return struct.pack("<HHIIIIII", RES_STRING_POOL_TYPE, header_size, size, len(offsets),
+                                     len(self.style_offsets), self.flags, strings_start, styles_start) + body
+
+
+          # --- XML chunks --------------------------------------------------------------------------------
+
+          def chunks(data, pos, end):
+              while pos < end:
+                  ctype, _, size = struct.unpack_from("<HHI", data, pos)
+                  yield ctype, bytearray(data[pos:pos + size])
+                  pos += size
+
+
+          def attributes(chunk):
+              """(offset, ns, name, raw, dtype, value) of each attribute of a start element."""
+              header_size = struct.unpack_from("<H", chunk, 2)[0]
+              ext = header_size
+              attr_start, attr_size, count = struct.unpack_from("<HHH", chunk, ext + 8)
+              for i in range(count):
+                  off = ext + attr_start + i * attr_size
+                  ns, name, raw = struct.unpack_from("<III", chunk, off)
+                  dtype = chunk[off + 15]
+                  value = struct.unpack_from("<I", chunk, off + 16)[0]
+                  yield off, ns, name, raw, dtype, value
+
+
+          def set_attr(chunk, off, raw, dtype, value):
+              struct.pack_into("<I", chunk, off + 8, raw)
+              struct.pack_into("<HBB", chunk, off + 12, 8, 0, dtype)
+              struct.pack_into("<I", chunk, off + 16, value)
+
+
+          def element_name(chunk, pool):
+              header_size = struct.unpack_from("<H", chunk, 2)[0]
+              return pool.strings[struct.unpack_from("<I", chunk, header_size + 4)[0]]
+
+
+          def add_entry(xml, icon_id):
+              """Returns the new XML bytes, or None if the file has no Morphe entry."""
+              ftype, fheader, fsize = struct.unpack_from("<HHI", xml, 0)
+              if ftype != RES_XML_TYPE:
+                  return None
+              parts = list(chunks(xml, fheader, fsize))
+              pool_i = next(i for i, (t, _) in enumerate(parts) if t == RES_STRING_POOL_TYPE)
+              pool = StringPool(parts[pool_i][1])
+              root_i = pool.find(KEY_ROOT)
+              if root_i is None or pool.find(NEW_KEY) is not None:
+                  return None  # no Morphe entry, or already added
+              android = pool.find(ANDROID_NS)
+              names = {n: pool.find(n) for n in ("key", "title", "icon", "data")}
+
+              # The start element keyed morphe_settings_root, and its matching end element.
+              start = None
+              for i, (t, c) in enumerate(parts):
+                  if t == RES_XML_START_ELEMENT and any(
+                          ns == android and name == names["key"] and raw == root_i
+                          for _, ns, name, raw, _, _ in attributes(c)):
+                      start = i
+                      break
+              if start is None:
+                  return None
+              depth, end = 0, None
+              for i in range(start, len(parts)):
+                  t = parts[i][0]
+                  if t == RES_XML_START_ELEMENT:
+                      depth += 1
+                  elif t == RES_XML_END_ELEMENT:
+                      depth -= 1
+                      if depth == 0:
+                          end = i
+                          break
+              if end is None:
+                  sys.exit("unbalanced XML around the Morphe entry")
+
+              key_i, title_i, data_i = pool.index(NEW_KEY), pool.index(NEW_TITLE), pool.index(NEW_DATA)
+              copy = [(t, bytearray(c)) for t, c in parts[start:end + 1]]
+              changed = set()
+              for t, c in copy:
+                  if t != RES_XML_START_ELEMENT:
+                      continue
+                  tag = element_name(c, pool)
+                  for off, ns, name, raw, dtype, value in attributes(c):
+                      if ns != android:
+                          continue
+                      if tag != "intent" and name == names["key"]:
+                          set_attr(c, off, key_i, TYPE_STRING, key_i)
+                          changed.add("key")
+                      elif tag != "intent" and name == names["title"]:
+                          set_attr(c, off, title_i, TYPE_STRING, title_i)
+                          changed.add("title")
+                      elif tag != "intent" and name == names["icon"] and icon_id is not None:
+                          set_attr(c, off, NO_INDEX, TYPE_REFERENCE, icon_id)
+                          changed.add("icon")
+                      elif tag == "intent" and name == names["data"]:
+                          set_attr(c, off, data_i, TYPE_STRING, data_i)
+                          changed.add("data")
+              if not {"key", "title", "data"} <= changed:
+                  sys.exit("the Morphe entry has no key, title or intent data: " + ", ".join(sorted(changed)))
+
+              parts[pool_i] = (RES_STRING_POOL_TYPE, bytearray(pool.build()))
+              parts[end + 1:end + 1] = copy
+              body = b"".join(bytes(c) for _, c in parts)
+              return struct.pack("<HHI", RES_XML_TYPE, fheader, fheader + len(body)) + body
+
+
+          def main():
+              apk = sys.argv[1]
+              icon_id = int(sys.argv[2], 16) if len(sys.argv) > 2 and sys.argv[2] else None
+              tmp = apk + ".tmp"
+              added = []
+              with zipfile.ZipFile(apk) as src, zipfile.ZipFile(tmp, "w") as dst:
+                  for info in src.infolist():
+                      data = src.read(info)
+                      if info.filename.startswith("res/") and info.filename.endswith(".xml") and (
+                              KEY_ROOT.encode() in data or KEY_ROOT.encode("utf-16-le") in data):
+                          new = add_entry(data, icon_id)
+                          if new is not None:
+                              data = new
+                              added.append(info.filename)
+                      dst.writestr(info, data, compress_type=info.compress_type)
+              if not added:
+                  os.remove(tmp)
+                  print("no Morphe settings entry found, nothing changed")
+                  sys.exit(2)
+              os.replace(tmp, apk)
+              for name in added:
+                  print("changed: " + name)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
       - name: Hook the in-app update check
         run: |
           set -euo pipefail
           # Morphe shows a "patches update notice" on app start. Its entry point is rewired to
           # YudharnUpdateCheck, which checks the latest release of $RELEASE_REPO instead and
-          # offers the new APK (download in the app, or open the release page).
+          # offers the new APK (download in the app, or open the release page). Morphe's settings
+          # activity also handles the "Check for updates" entry that the patch step adds below
+          # Morphe's entry in the app settings, to check by hand.
           sudo apt-get update -qq
           sudo apt-get install -y -qq smali >/dev/null
           PLATFORM=$(find "$ANDROID_HOME/platforms" -mindepth 1 -maxdepth 1 -name 'android-*' | sort -V | tail -n1)
@@ -704,6 +959,9 @@ jobs:
           import android.content.DialogInterface;
           import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.ColorDrawable;
           import android.net.Uri;
           import android.os.Environment;
           import android.text.SpannableStringBuilder;
@@ -712,6 +970,7 @@ jobs:
           import android.text.style.ClickableSpan;
           import android.util.Log;
           import android.view.View;
+          import android.view.WindowManager;
           import android.widget.TextView;
           import android.widget.Toast;
 
@@ -726,9 +985,11 @@ jobs:
           import java.util.regex.Pattern;
 
           /**
-           * On app start, checks the latest GitHub release of the build repo and offers the new APK
-           * when it holds a newer build of this app (newer app version, or the same app version built
-           * with newer patches).
+           * Checks the latest GitHub release of the build repo and offers the new APK when it holds a
+           * newer build of this app (newer app version, or the same app version built with newer patches).
+           * <p>
+           * Runs on app start (at most once every CHECK_INTERVAL_MS), and on demand from the
+           * "Check for updates" entry below Morphe's entry in the app settings.
            */
           public final class YudharnUpdateCheck {
               private static final String TAG = "YudharnUpdateCheck";
@@ -737,13 +998,59 @@ jobs:
               private static final String PREFS = "yudharn_update_check";
               private static final String PREF_SKIPPED = "skipped_tag";
               private static final String PREF_LAST_CHECK = "last_check";
-              /** At most one GitHub request per this interval, however often the app is opened. */
+              /** Intent data of the "Check for updates" entry in the app settings (add_settings_entry.py). */
+              private static final String CHECK_INTENT = "yudharn_check_updates";
+              /** At most one automatic GitHub request per this interval, however often the app is opened. */
               private static final long CHECK_INTERVAL_MS = 30 * 60 * 1000L;
 
               private static volatile boolean running;
 
               private YudharnUpdateCheck() {
               }
+
+              /** Which build of the release belongs to the running app. */
+              private static final class App {
+                  final String key;
+                  final String assetPattern;
+                  final String name;
+
+                  App(String key, String assetPattern, String name) {
+                      this.key = key;
+                      this.assetPattern = assetPattern;
+                      this.name = name;
+                  }
+
+                  static App of(String pkg) {
+                      if ("com.google.android.youtube".equals(pkg)) {
+                          return new App("yt", "^YouTube-[0-9].*\\.apk$", "YouTube");
+                      }
+                      if ("com.google.android.apps.youtube.music".equals(pkg)) {
+                          return new App("ytm", "^YouTube-Music-.*\\.apk$", "YouTube Music");
+                      }
+                      return null;
+                  }
+              }
+
+              private static final class Update {
+                  App app;
+                  String tag;
+                  String releaseUrl;
+                  String assetName;
+                  String assetUrl;
+                  long assetSize;
+                  String remoteVersion;
+                  String installedVersion;
+                  String remotePatches;
+                  String installedPatches;
+                  boolean newer;
+                  boolean skipped;
+                  /** Set when the check could not tell whether there is an update. */
+                  String error;
+              }
+
+              // ---------------------------------------------------------------------------------------
+              // Automatic check
+              // ---------------------------------------------------------------------------------------
 
               /**
                * Called from the app's main activity every time it is created (replaces Morphe's patches
@@ -753,40 +1060,26 @@ jobs:
               public static void check(final Activity activity) {
                   try {
                       if (running) return;
-                      final SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                      final App app = App.of(activity.getPackageName());
+                      if (app == null) return;
+                      final SharedPreferences prefs = prefs(activity);
                       final long now = System.currentTimeMillis();
                       long last = prefs.getLong(PREF_LAST_CHECK, 0);
                       if (last > now) last = 0; // clock moved back
                       if (now - last < CHECK_INTERVAL_MS) return;
                       running = true;
 
-                      final String pkg = activity.getPackageName();
-                      final String key;
-                      final String assetPattern;
-                      final String appName;
-                      if ("com.google.android.youtube".equals(pkg)) {
-                          key = "yt";
-                          assetPattern = "^YouTube-[0-9].*\\.apk$";
-                          appName = "YouTube";
-                      } else if ("com.google.android.apps.youtube.music".equals(pkg)) {
-                          key = "ytm";
-                          assetPattern = "^YouTube-Music-.*\\.apk$";
-                          appName = "YouTube Music";
-                      } else {
-                          return;
-                      }
-
                       new Thread(new Runnable() {
                           @Override
                           public void run() {
                               try {
-                                  final Update update = fetch(activity, key, assetPattern, appName);
+                                  final Update u = fetch(activity, app);
                                   prefs.edit().putLong(PREF_LAST_CHECK, now).apply();
-                                  if (update == null) return;
+                                  if (u.error != null || !u.newer || u.skipped) return;
                                   activity.runOnUiThread(new Runnable() {
                                       @Override
                                       public void run() {
-                                          showDialog(activity, update);
+                                          showUpdateDialog(activity, u);
                                       }
                                   });
                               } catch (Throwable t) {
@@ -802,20 +1095,138 @@ jobs:
                   }
               }
 
-              private static final class Update {
-                  String appName;
-                  String tag;
-                  String releaseUrl;
-                  String assetName;
-                  String assetUrl;
-                  long assetSize;
-                  String remoteVersion;
-                  String installedVersion;
-                  String remotePatches;
-                  String installedPatches;
+              // ---------------------------------------------------------------------------------------
+              // "Check for updates" in the app settings, below Morphe's entry
+              // ---------------------------------------------------------------------------------------
+
+              /**
+               * Called first thing when Morphe's settings activity starts. The "Check for updates" entry
+               * added below Morphe's entry in the app settings opens that same activity with the data
+               * CHECK_INTENT. Then this runs the check on a transparent activity, so the result shows as a
+               * dialog over the app settings, and the activity closes with the dialog.
+               *
+               * @return true if the intent was ours and the Morphe settings must not be shown.
+               */
+              public static boolean handleSettingsIntent(final Activity activity) {
+                  try {
+                      Intent intent = activity.getIntent();
+                      if (intent == null || !CHECK_INTENT.equals(intent.getDataString())) return false;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+                  try {
+                      App app = App.of(activity.getPackageName());
+                      if (app == null) {
+                          close(activity);
+                          return true;
+                      }
+                      makeTransparent(activity);
+                      checkNow(activity, app);
+                  } catch (Throwable t) {
+                      Log.w(TAG, "Update check failed", t);
+                      close(activity);
+                  }
+                  return true;
               }
 
-              private static Update fetch(Context context, String key, String assetPattern, String appName) throws Exception {
+              /** Manual check: ignores the interval and "Skip this version", and always reports back. */
+              private static void checkNow(final Activity activity, final App app) {
+                  if (running) {
+                      Toast.makeText(activity, "Already checking for updates…", Toast.LENGTH_SHORT).show();
+                      close(activity);
+                      return;
+                  }
+                  running = true;
+
+                  final AlertDialog progress = new AlertDialog.Builder(activity)
+                          .setMessage("Checking for updates…")
+                          .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                              @Override
+                              public void onCancel(DialogInterface d) {
+                                  close(activity);
+                              }
+                          })
+                          .show();
+
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          Update u = null;
+                          String failure = null;
+                          try {
+                              u = fetch(activity, app);
+                              if (u.error == null) {
+                                  prefs(activity).edit().putLong(PREF_LAST_CHECK, System.currentTimeMillis()).apply();
+                              }
+                          } catch (Throwable t) {
+                              Log.w(TAG, "Update check failed", t);
+                              failure = "Could not reach GitHub. Check your internet connection and try again.";
+                          } finally {
+                              running = false;
+                          }
+                          final Update result = u;
+                          final String message = failure != null ? failure : u.error;
+                          activity.runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  // Cancelled with the back button: the activity is already closing.
+                                  if (activity.isFinishing() || !progress.isShowing()) return;
+                                  progress.dismiss();
+                                  AlertDialog shown;
+                                  if (message != null) {
+                                      shown = showInfoDialog(activity, "Couldn't check for updates", message, null);
+                                  } else if (result.newer) {
+                                      shown = showUpdateDialog(activity, result);
+                                  } else {
+                                      shown = showUpToDateDialog(activity, result);
+                                  }
+                                  if (shown == null) {
+                                      close(activity);
+                                  } else {
+                                      shown.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                                          @Override
+                                          public void onDismiss(DialogInterface d) {
+                                              close(activity);
+                                          }
+                                      });
+                                  }
+                              }
+                          });
+                      }
+                  }, TAG).start();
+              }
+
+              /** Shows the app settings behind the dialog instead of an empty screen (Android 11+). */
+              private static void makeTransparent(Activity activity) {
+                  try {
+                      activity.getWindow().setFormat(PixelFormat.TRANSLUCENT);
+                      activity.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                      activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                      // Activity.setTranslucent(boolean), public since API 30.
+                      Activity.class.getMethod("setTranslucent", boolean.class).invoke(activity, true);
+                  } catch (Throwable t) {
+                      Log.i(TAG, "Cannot make the activity transparent", t);
+                  }
+              }
+
+              private static void close(Activity activity) {
+                  try {
+                      if (!activity.isFinishing()) {
+                          activity.finish();
+                          activity.overridePendingTransition(0, 0);
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              // ---------------------------------------------------------------------------------------
+              // GitHub
+              // ---------------------------------------------------------------------------------------
+
+              private static Update fetch(Context context, App app) throws Exception {
+                  Update u = new Update();
+                  u.app = app;
+
                   HttpURLConnection c = (HttpURLConnection) new URL(
                           "https://api.github.com/repos/" + REPO + "/releases/latest").openConnection();
                   c.setConnectTimeout(8000);
@@ -824,9 +1235,13 @@ jobs:
                   c.setRequestProperty("User-Agent", "YouTube-Patched-update-check");
                   String body;
                   try {
-                      if (c.getResponseCode() != 200) {
-                          Log.i(TAG, "GitHub answered " + c.getResponseCode());
-                          return null;
+                      int code = c.getResponseCode();
+                      if (code != 200) {
+                          Log.i(TAG, "GitHub answered " + code);
+                          u.error = (code == 403 || code == 429)
+                                  ? "GitHub is limiting requests from your network right now. Try again in a while."
+                                  : "GitHub answered with error " + code + ". Try again later.";
+                          return u;
                       }
                       body = read(c.getInputStream());
                   } finally {
@@ -834,33 +1249,30 @@ jobs:
                   }
 
                   JSONObject release = new JSONObject(body);
-                  Update u = new Update();
-                  u.appName = appName;
                   u.tag = release.optString("tag_name", "");
                   u.releaseUrl = release.optString("html_url", "https://github.com/" + REPO + "/releases/latest");
 
                   // Tag: morphe-v<patches>-yt-<version>-ytm-<version>[-gb-...]
-                  Matcher v = Pattern.compile("-" + key + "-([0-9.]+[0-9])").matcher(u.tag);
+                  Matcher v = Pattern.compile("-" + app.key + "-([0-9.]+[0-9])").matcher(u.tag);
                   Matcher p = Pattern.compile("^morphe-v(.+?)-yt-").matcher(u.tag);
-                  if (!v.find()) return null;
+                  if (!v.find()) {
+                      u.error = "The latest release has no " + app.name + " build.";
+                      return u;
+                  }
                   u.remoteVersion = v.group(1);
                   u.remotePatches = p.find() ? p.group(1) : "";
+                  u.skipped = u.tag.equals(prefs(context).getString(PREF_SKIPPED, ""));
 
-                  if (u.tag.equals(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PREF_SKIPPED, ""))) {
-                      return null;
-                  }
-
-                  u.installedVersion = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+                  u.installedVersion = installedVersion(context);
                   u.installedPatches = installedPatchesVersion();
 
-                  int app = compareNumbers(u.remoteVersion, u.installedVersion);
-                  boolean newer = app > 0
-                          || (app == 0 && !u.remotePatches.isEmpty() && !u.installedPatches.isEmpty()
+                  int cmp = compareNumbers(u.remoteVersion, u.installedVersion);
+                  u.newer = cmp > 0
+                          || (cmp == 0 && !u.remotePatches.isEmpty() && !u.installedPatches.isEmpty()
                           && comparePatches(u.remotePatches, u.installedPatches) > 0);
-                  if (!newer) return null;
 
                   JSONArray assets = release.optJSONArray("assets");
-                  Pattern wanted = Pattern.compile(assetPattern);
+                  Pattern wanted = Pattern.compile(app.assetPattern);
                   for (int i = 0; assets != null && i < assets.length(); i++) {
                       JSONObject a = assets.getJSONObject(i);
                       String name = a.optString("name");
@@ -874,37 +1286,21 @@ jobs:
                   return u;
               }
 
-              private static String installedPatchesVersion() {
-                  try {
-                      Object v = Class.forName("app.morphe.extension.shared.Utils")
-                              .getMethod("getPatchesReleaseVersion").invoke(null);
-                      return v == null ? "" : stripV(v.toString());
-                  } catch (Throwable t) {
-                      return "";
-                  }
-              }
+              // ---------------------------------------------------------------------------------------
+              // Dialogs
+              // ---------------------------------------------------------------------------------------
 
-              private static void showDialog(final Activity activity, final Update u) {
-                  if (activity.isFinishing()) return;
+              private static AlertDialog showUpdateDialog(final Activity activity, final Update u) {
+                  if (activity.isFinishing()) return null;
 
                   SpannableStringBuilder msg = new SpannableStringBuilder();
-                  msg.append("A new build of ").append(u.appName).append(" is available.\n\n")
+                  msg.append("A new build of ").append(u.app.name).append(" is available.\n\n")
                           .append("New: ").append(u.remoteVersion);
                   if (!u.remotePatches.isEmpty()) msg.append(" (patches ").append(u.remotePatches).append(")");
                   msg.append("\nInstalled: ").append(u.installedVersion);
                   if (!u.installedPatches.isEmpty()) msg.append(" (patches ").append(u.installedPatches).append(")");
                   if (u.assetSize > 0) msg.append("\n\nDownload size: ").append(String.valueOf(u.assetSize / (1024 * 1024))).append(" MB");
-
-                  // Tappable link to the release page (changes, patch version and SHA-256 of each APK)
-                  msg.append("\n\nRelease notes: ");
-                  int start = msg.length();
-                  msg.append("github.com/").append(REPO);
-                  msg.setSpan(new ClickableSpan() {
-                      @Override
-                      public void onClick(View widget) {
-                          open(activity, u.releaseUrl);
-                      }
-                  }, start, msg.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                  appendReleaseLink(activity, msg, u.releaseUrl);
 
                   AlertDialog.Builder b = new AlertDialog.Builder(activity)
                           .setTitle("Update available")
@@ -913,8 +1309,7 @@ jobs:
                           .setNeutralButton("Skip this version", new DialogInterface.OnClickListener() {
                               @Override
                               public void onClick(DialogInterface d, int w) {
-                                  activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                                          .edit().putString(PREF_SKIPPED, u.tag).apply();
+                                  prefs(activity).edit().putString(PREF_SKIPPED, u.tag).apply();
                               }
                           })
                           .setPositiveButton(u.assetUrl != null ? "Download" : "Open release", new DialogInterface.OnClickListener() {
@@ -927,9 +1322,46 @@ jobs:
                                   }
                               }
                           });
-                  AlertDialog dialog = b.show();
+                  return linkify(b.show());
+              }
+
+              private static AlertDialog showUpToDateDialog(Activity activity, Update u) {
+                  StringBuilder s = new StringBuilder("You have the newest build of ").append(u.app.name).append(".\n\nInstalled: ")
+                          .append(u.installedVersion);
+                  if (!u.installedPatches.isEmpty()) s.append(" (patches ").append(u.installedPatches).append(")");
+                  s.append("\nLatest release: ").append(u.remoteVersion);
+                  if (!u.remotePatches.isEmpty()) s.append(" (patches ").append(u.remotePatches).append(")");
+                  return showInfoDialog(activity, "No update available", s.toString(), u.releaseUrl);
+              }
+
+              private static AlertDialog showInfoDialog(Activity activity, String title, String text, String releaseUrl) {
+                  SpannableStringBuilder msg = new SpannableStringBuilder(text);
+                  appendReleaseLink(activity, msg,
+                          releaseUrl != null ? releaseUrl : "https://github.com/" + REPO + "/releases/latest");
+                  return linkify(new AlertDialog.Builder(activity)
+                          .setTitle(title)
+                          .setMessage(msg)
+                          .setPositiveButton(android.R.string.ok, null)
+                          .show());
+              }
+
+              /** Tappable link to the release page (changes, patch version and SHA-256 of each APK). */
+              private static void appendReleaseLink(final Activity activity, SpannableStringBuilder msg, final String url) {
+                  msg.append("\n\nRelease notes: ");
+                  int start = msg.length();
+                  msg.append("github.com/").append(REPO);
+                  msg.setSpan(new ClickableSpan() {
+                      @Override
+                      public void onClick(View widget) {
+                          open(activity, url);
+                      }
+                  }, start, msg.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+              }
+
+              private static AlertDialog linkify(AlertDialog dialog) {
                   TextView message = (TextView) dialog.findViewById(android.R.id.message);
                   if (message != null) message.setMovementMethod(LinkMovementMethod.getInstance());
+                  return dialog;
               }
 
               /** Downloads with the system download manager: one stream, with a notification that opens the installer. */
@@ -938,7 +1370,7 @@ jobs:
                       DownloadManager dm = (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
                       DownloadManager.Request r = new DownloadManager.Request(Uri.parse(u.assetUrl))
                               .setTitle(u.assetName)
-                              .setDescription(u.appName + " update")
+                              .setDescription(u.app.name + " update")
                               .setMimeType("application/vnd.android.package-archive")
                               .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                               .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, u.assetName);
@@ -956,6 +1388,37 @@ jobs:
                       activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                   } catch (Throwable t) {
                       Log.w(TAG, "Cannot open " + url, t);
+                  }
+              }
+
+              // ---------------------------------------------------------------------------------------
+              // Helpers
+              // ---------------------------------------------------------------------------------------
+
+              private static SharedPreferences prefs(Context context) {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              private static String installedVersion(Context context) {
+                  try {
+                      String v = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+                      return v == null ? "" : v;
+                  } catch (Throwable t) {
+                      return "";
+                  }
+              }
+
+              private static String installedPatchesVersion() {
+                  Object v = callStatic("app.morphe.extension.shared.Utils", "getPatchesReleaseVersion");
+                  return v == null ? "" : stripV(v.toString());
+              }
+
+              /** Calls a no-argument static method of Morphe's extension by name, or returns null. */
+              private static Object callStatic(String className, String method) {
+                  try {
+                      return Class.forName(className).getMethod(method).invoke(null);
+                  } catch (Throwable t) {
+                      return null;
                   }
               }
 
@@ -1013,8 +1476,13 @@ jobs:
           """Point Morphe's startup "patches update notice" at our own update check.
 
           Adds the classes of <check.dex> to every extension in the .mpp that holds
-          PatchesUpdateNoticePatch, and makes PatchesUpdateNoticePatch.showNoticeIfNeeded(Activity)
-          call YudharnUpdateCheck.check(Activity) instead. Needs baksmali and smali on PATH.
+          PatchesUpdateNoticePatch, and:
+          - makes PatchesUpdateNoticePatch.showNoticeIfNeeded(Activity) call
+            YudharnUpdateCheck.check(Activity) instead
+          - makes Morphe's settings activity (BaseActivityHook.initialize) first call
+            YudharnUpdateCheck.handleSettingsIntent(Activity), for the "Check for updates" entry that
+            add_settings_entry.py puts in the app settings
+          Needs baksmali and smali on PATH.
 
           usage: hook_update_check.py <patches.mpp> <check.dex>
           """
@@ -1038,6 +1506,42 @@ jobs:
               return-void
           .end method"""
 
+          ACTIVITY_HOOK = "app/morphe/extension/shared/settings/BaseActivityHook.smali"
+          INITIALIZE = re.compile(
+              r"(\.method public static initialize\(Lapp/morphe/extension/shared/settings/BaseActivityHook;"
+              r"Landroid/app/Activity;\)V\n +\.registers \d+\n)(.*?)(\n    (?:\.line|:|[a-z]))", re.S)
+          HANDLE_INTENT = """
+              invoke-static {p1}, Lapp/morphe/extension/shared/patches/YudharnUpdateCheck;->handleSettingsIntent(Landroid/app/Activity;)Z
+
+              move-result v0
+
+              if-eqz v0, :yudharn_not_check_intent
+
+              return-void
+
+              :yudharn_not_check_intent
+          """
+
+
+          def hook_settings_activity(tree):
+              """True if this extension has Morphe's settings activity and it now handles our intent."""
+              path = os.path.join(tree, ACTIVITY_HOOK)
+              if not os.path.exists(path):
+                  return False
+              with open(path, encoding="utf-8") as f:
+                  text = f.read()
+              m = INITIALIZE.search(text)
+              # v0 is used as a scratch register, so it must not be one of the two parameters.
+              n = 1 if m and int(re.search(r"\.registers (\d+)", m.group(1)).group(1)) > 2 else 0
+              if n:
+                  text = text[:m.start()] + m.group(1) + m.group(2) + HANDLE_INTENT + m.group(3) + text[m.end():]
+              if n != 1:
+                  print("::warning::BaseActivityHook.initialize changed, \"Check for updates\" in the settings won't work")
+                  return False
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(text)
+              return True
+
 
           def hook(dex_bytes, check_dex, work):
               src, tree, out = (os.path.join(work, n) for n in ("in.dex", "smali", "out.dex"))
@@ -1052,9 +1556,10 @@ jobs:
                   sys.exit("showNoticeIfNeeded(Activity) not found, the patches layout changed")
               with open(path, "w", encoding="utf-8") as f:
                   f.write(text)
+              settings = hook_settings_activity(tree)
               subprocess.run(["smali", "a", "--api", "26", tree, "-o", out], check=True)
               with open(out, "rb") as f:
-                  return f.read()
+                  return f.read(), settings
 
 
           def main():
@@ -1066,15 +1571,17 @@ jobs:
                       data = src.read(info)
                       if info.filename.endswith(".mpe") and NOTICE in data:
                           work = tempfile.mkdtemp()
-                          data = hook(data, check_dex, work)
+                          data, settings = hook(data, check_dex, work)
                           shutil.rmtree(work)
-                          hooked.append(info.filename)
+                          hooked.append(info.filename + (" (+ settings activity)" if settings else ""))
                       dst.writestr(info, data, compress_type=info.compress_type)
               if not hooked:
                   os.remove(tmp)
                   sys.exit("PatchesUpdateNoticePatch not found in any extension, the patches layout changed")
               os.replace(tmp, mpp)
               print("update check hooked into: " + ", ".join(hooked))
+              if not any(h.endswith("(+ settings activity)") for h in hooked):
+                  print("::warning::Morphe's settings activity not found, \"Check for updates\" in the settings won't work")
 
 
           if __name__ == "__main__":
@@ -1233,6 +1740,31 @@ jobs:
           java -jar bins/morphe.jar "${ARGS[@]}" "${{ steps.apk.outputs.file }}"
 
           if [ "$SIGNATURE" = "original" ]; then
+            # "Check for updates" below Morphe's entry in the app settings. It opens Morphe's
+            # settings activity with its own intent data, which YudharnUpdateCheck picks up.
+            AAPT2=$(find "${ANDROID_HOME:-/nonexistent}/build-tools" -name aapt2 -type f 2>/dev/null | sort -V | tail -n1 || true)
+            ICON_ID=""
+            if [ -n "$AAPT2" ]; then
+              ICON_ID=$("$AAPT2" dump resources "$PATCHED" 2>/dev/null \
+                | sed -n 's#^ *resource \(0x[0-9a-fA-F]*\) drawable/morphe_settings_arrow_time\( .*\)\{0,1\}$#\1#p' | head -n1 || true)
+            fi
+            rc=0
+            ENTRY_LOG=$(python3 -I bins/add_settings_entry.py "$PATCHED" "$ICON_ID") || rc=$?
+            echo "$ENTRY_LOG"
+            if [ "$rc" = 0 ]; then
+              echo "Check for updates added to the app settings (icon: ${ICON_ID:-none})"
+              if [ -n "$AAPT2" ]; then
+                while read -r f; do
+                  "$AAPT2" dump xmltree --file "$f" "$PATCHED" | grep -q 'yudharn_check_updates' \
+                    || { echo "::error::$f is unreadable after adding Check for updates"; exit 1; }
+                done < <(sed -n 's/^changed: //p' <<< "$ENTRY_LOG")
+              fi
+            elif [ "$rc" = 2 ]; then
+              echo "::warning::Morphe's entry is not in the app settings, so Check for updates was not added"
+            else
+              echo "::error::Adding Check for updates to the app settings failed"; exit 1
+            fi
+
             # --unsigned skips the signing step, and with it the zip alignment: uncompressed native libs
             # must sit on page boundaries or Android refuses the APK ("Failed to extract native libraries")
             ZIPALIGN=$(find "${ANDROID_HOME:-/nonexistent}/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n1 || true)
