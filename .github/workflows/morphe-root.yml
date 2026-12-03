@@ -59,8 +59,11 @@ on:
         type: boolean
         default: false
   schedule:
-    # Every day at 19:17 UTC
+    # Twice a day, 19:17 and 07:47 UTC. GitHub sometimes drops a scheduled
+    # run, so the second one is a backup. Nothing is rebuilt if the latest
+    # release already has the same versions.
     - cron: "17 19 * * *"
+    - cron: "47 7 * * *"
 
 permissions:
   contents: read
