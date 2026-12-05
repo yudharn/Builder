@@ -1475,13 +1475,14 @@ jobs:
           #!/usr/bin/env python3
           """Point Morphe's startup "patches update notice" at our own update check.
 
-          Adds the classes of <check.dex> to every extension in the .mpp that holds
+          Adds the classes of <check.dex> to the extension in the .mpp that holds
           PatchesUpdateNoticePatch, and:
           - makes PatchesUpdateNoticePatch.showNoticeIfNeeded(Activity) call
             YudharnUpdateCheck.check(Activity) instead
-          - makes Morphe's settings activity (BaseActivityHook.initialize) first call
-            YudharnUpdateCheck.handleSettingsIntent(Activity), for the "Check for updates" entry that
-            add_settings_entry.py puts in the app settings
+          - makes Morphe's settings activity (BaseActivityHook.initialize, or the
+            YouTube/Music activity hook of older patch layouts) first call
+            YudharnUpdateCheck.handleSettingsIntent(Activity), for the "Check for updates"
+            entry that add_settings_entry.py puts in the app settings
           Needs baksmali and smali on PATH.
 
           usage: hook_update_check.py <patches.mpp> <check.dex>
@@ -1506,11 +1507,17 @@ jobs:
               return-void
           .end method"""
 
-          ACTIVITY_HOOK = "app/morphe/extension/shared/settings/BaseActivityHook.smali"
+          BASE_HOOK = "app/morphe/extension/shared/settings/BaseActivityHook.smali"
+          YOUTUBE_HOOK = "app/morphe/extension/youtube/settings/YouTubeActivityHook.smali"
+          MUSIC_HOOK = "app/morphe/extension/music/settings/MusicActivityHook.smali"
+          BASE_CLASS = b"Lapp/morphe/extension/shared/settings/BaseActivityHook;"
+          YOUTUBE_CLASS = b"Lapp/morphe/extension/youtube/settings/YouTubeActivityHook;"
+          MUSIC_CLASS = b"Lapp/morphe/extension/music/settings/MusicActivityHook;"
           INITIALIZE = re.compile(
-              r"(\.method public static initialize\(Lapp/morphe/extension/shared/settings/BaseActivityHook;"
-              r"Landroid/app/Activity;\)V\n +\.registers \d+\n)(.*?)(\n    (?:\.line|:|[a-z]))", re.S)
-          HANDLE_INTENT = """
+              r"(\.method public static initialize\((?:Lapp/morphe/extension/shared/settings/BaseActivityHook;)?"
+              r"Landroid/app/Activity;\)V\n +\.registers (\d+)\n)(.*?)(\n    (?:\.line|:|[a-z]))", re.S)
+          HANDLE_INTENT = {
+              "p1": """
               invoke-static {p1}, Lapp/morphe/extension/shared/patches/YudharnUpdateCheck;->handleSettingsIntent(Landroid/app/Activity;)Z
 
               move-result v0
@@ -1520,35 +1527,59 @@ jobs:
               return-void
 
               :yudharn_not_check_intent
-          """
+          """,
+              "p0": """
+              invoke-static {p0}, Lapp/morphe/extension/shared/patches/YudharnUpdateCheck;->handleSettingsIntent(Landroid/app/Activity;)Z
+
+              move-result v0
+
+              if-eqz v0, :yudharn_not_check_intent
+
+              return-void
+
+              :yudharn_not_check_intent
+          """,
+          }
 
 
-          def hook_settings_activity(tree):
-              """True if this extension has Morphe's settings activity and it now handles our intent."""
-              path = os.path.join(tree, ACTIVITY_HOOK)
-              if not os.path.exists(path):
-                  return False
-              with open(path, encoding="utf-8") as f:
-                  text = f.read()
-              m = INITIALIZE.search(text)
-              # v0 is used as a scratch register, so it must not be one of the two parameters.
-              n = 1 if m and int(re.search(r"\.registers (\d+)", m.group(1)).group(1)) > 2 else 0
-              if n:
-                  text = text[:m.start()] + m.group(1) + m.group(2) + HANDLE_INTENT + m.group(3) + text[m.end():]
-              if n != 1:
-                  print("::warning::BaseActivityHook.initialize changed, \"Check for updates\" in the settings won't work")
-                  return False
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(text)
-              return True
+          def hook_settings_activity(tree, paths):
+              """Path of a settings hook that now handles our intent, or None."""
+              for path in paths:
+                  activity_register = "p1" if path == BASE_HOOK else "p0"
+                  smali_path = os.path.join(tree, path)
+                  if not os.path.exists(smali_path):
+                      continue
+                  with open(smali_path, encoding="utf-8") as f:
+                      text = f.read()
+                  if "handleSettingsIntent" in text:
+                      return path
+                  m = INITIALIZE.search(text)
+                  # v0 is used as a scratch register, so it must not be one of the parameters.
+                  # BaseActivityHook.initialize(hook, activity) has 2, the app hooks have 1.
+                  n = 1 if m and int(m.group(2)) > (2 if activity_register == "p1" else 1) else 0
+                  if n:
+                      text = text[:m.start()] + m.group(1) + HANDLE_INTENT[activity_register] + m.group(3) + m.group(4) + text[m.end():]
+                      with open(smali_path, "w", encoding="utf-8") as f:
+                          f.write(text)
+                      return path
+                  print("::warning::%s.initialize changed, \"Check for updates\" in the settings won't work" % path)
+              return None
 
 
-          def hook(dex_bytes, check_dex, work):
+          def baksmali(dex, tree):
+              subprocess.run(["baksmali", "d", "--api", "26", dex, "-o", tree], check=True)
+
+
+          def smali(tree, out):
+              subprocess.run(["smali", "a", "--api", "26", tree, "-o", out], check=True)
+
+
+          def hook_notice(dex_bytes, check_dex, work):
               src, tree, out = (os.path.join(work, n) for n in ("in.dex", "smali", "out.dex"))
               with open(src, "wb") as f:
                   f.write(dex_bytes)
-              subprocess.run(["baksmali", "d", "--api", "26", src, "-o", tree], check=True)
-              subprocess.run(["baksmali", "d", "--api", "26", check_dex, "-o", tree], check=True)
+              baksmali(src, tree)
+              baksmali(check_dex, tree)
               path = os.path.join(tree, SMALI)
               with open(path, encoding="utf-8") as f:
                   text, n = METHOD.subn(NEW_METHOD, f.read())
@@ -1556,8 +1587,21 @@ jobs:
                   sys.exit("showNoticeIfNeeded(Activity) not found, the patches layout changed")
               with open(path, "w", encoding="utf-8") as f:
                   f.write(text)
-              settings = hook_settings_activity(tree)
-              subprocess.run(["smali", "a", "--api", "26", tree, "-o", out], check=True)
+              settings = hook_settings_activity(tree, (BASE_HOOK, YOUTUBE_HOOK, MUSIC_HOOK))
+              smali(tree, out)
+              with open(out, "rb") as f:
+                  return f.read(), settings
+
+
+          def hook_settings(dex_bytes, paths, work):
+              src, tree, out = (os.path.join(work, n) for n in ("in.dex", "smali", "out.dex"))
+              with open(src, "wb") as f:
+                  f.write(dex_bytes)
+              baksmali(src, tree)
+              settings = hook_settings_activity(tree, paths)
+              if settings is None:
+                  return dex_bytes, None
+              smali(tree, out)
               with open(out, "rb") as f:
                   return f.read(), settings
 
@@ -1565,22 +1609,64 @@ jobs:
           def main():
               mpp, check_dex = sys.argv[1], sys.argv[2]
               tmp = mpp + ".tmp"
+              with zipfile.ZipFile(mpp) as src:
+                  entries = [(info, src.read(info)) for info in src.infolist()]
+
+              def patch_settings(index, paths):
+                  info, data = entries[index]
+                  work = tempfile.mkdtemp()
+                  data, settings = hook_settings(data, paths, work)
+                  shutil.rmtree(work)
+                  entries[index] = (info, data)
+                  return settings
+
               hooked = []
-              with zipfile.ZipFile(mpp) as src, zipfile.ZipFile(tmp, "w") as dst:
-                  for info in src.infolist():
-                      data = src.read(info)
-                      if info.filename.endswith(".mpe") and NOTICE in data:
-                          work = tempfile.mkdtemp()
-                          data, settings = hook(data, check_dex, work)
-                          shutil.rmtree(work)
-                          hooked.append(info.filename + (" (+ settings activity)" if settings else ""))
-                      dst.writestr(info, data, compress_type=info.compress_type)
+              settings_hooked = []
+              for i, (info, data) in enumerate(entries):
+                  if info.filename.endswith(".mpe") and NOTICE in data:
+                      work = tempfile.mkdtemp()
+                      data, settings = hook_notice(data, check_dex, work)
+                      shutil.rmtree(work)
+                      entries[i] = (info, data)
+                      hooked.append(info.filename)
+                      if settings:
+                          settings_hooked.append(settings)
+
+              # BaseActivityHook moved to shared-youtube.mpe in newer patch layouts, so look
+              # for it in every extension instead of assuming it lives with the notice patch.
+              if not settings_hooked:
+                  for i, (info, data) in enumerate(entries):
+                      if info.filename.endswith(".mpe") and BASE_CLASS in data:
+                          settings = patch_settings(i, (BASE_HOOK,))
+                          if settings:
+                              settings_hooked.append(settings)
+                              break
+
+              # If BaseActivityHook is gone or changed, hook the app-specific entry points.
+              if not settings_hooked:
+                  for i, (info, data) in enumerate(entries):
+                      if not info.filename.endswith(".mpe"):
+                          continue
+                      if info.filename.endswith("youtube.mpe") and YOUTUBE_CLASS in data:
+                          settings = patch_settings(i, (YOUTUBE_HOOK,))
+                          if settings:
+                              settings_hooked.append(settings)
+                      elif info.filename.endswith("music.mpe") and MUSIC_CLASS in data:
+                          settings = patch_settings(i, (MUSIC_HOOK,))
+                          if settings:
+                              settings_hooked.append(settings)
+
               if not hooked:
-                  os.remove(tmp)
                   sys.exit("PatchesUpdateNoticePatch not found in any extension, the patches layout changed")
+
+              with zipfile.ZipFile(tmp, "w") as dst:
+                  for info, data in entries:
+                      dst.writestr(info, data, compress_type=info.compress_type)
               os.replace(tmp, mpp)
               print("update check hooked into: " + ", ".join(hooked))
-              if not any(h.endswith("(+ settings activity)") for h in hooked):
+              if settings_hooked:
+                  print("settings activity hooked: " + ", ".join(settings_hooked))
+              else:
                   print("::warning::Morphe's settings activity not found, \"Check for updates\" in the settings won't work")
 
 
