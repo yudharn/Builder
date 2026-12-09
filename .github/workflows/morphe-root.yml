@@ -2672,6 +2672,20 @@ jobs:
             fi
           done
 
+          # Always bundle the newest MicroG Re build (needed to sign in on the
+          # NONROOT YouTube apps): the plain microg-<version>.apk asset of the
+          # newest MorpheApp/MicroG-RE release.
+          MICROG_TAG=$(gh api "repos/MorpheApp/MicroG-RE/releases?per_page=5" --jq '[.[] | select(.draft | not)][0].tag_name')
+          [ -n "$MICROG_TAG" ] || { echo "::error::Could not resolve the latest MicroG-RE release"; exit 1; }
+          MICROG_ASSET="microg-${MICROG_TAG}.apk"
+          echo "Bundling MicroG: $MICROG_ASSET (MorpheApp/MicroG-RE $MICROG_TAG)"
+          ok=""
+          for try in 1 2 3; do
+            if gh release download "$MICROG_TAG" -R MorpheApp/MicroG-RE -p "$MICROG_ASSET" -D . --clobber; then ok=1; break; fi
+            echo "::warning::MicroG download attempt $try failed, retrying"; sleep 5
+          done
+          [ -n "$ok" ] || { echo "::error::Could not download $MICROG_ASSET from MorpheApp/MicroG-RE"; exit 1; }
+
           YT=$(compgen -G 'YouTube-[0-9]*.apk' | head -n1 | sed -E 's/^YouTube-([^-]+)-.*/\1/' || true)
           YTM=$(compgen -G 'YouTube-Music-*.apk' | head -n1 | sed -E 's/^YouTube-Music-([^-]+)-.*/\1/' || true)
 
@@ -2693,7 +2707,8 @@ jobs:
             echo "YouTube and YouTube Music check this repo on start and offer the new build when there is one."
             echo
             echo "**ROOT** builds keep the original package names. YouTube apps are without MicroG: \`GmsCore support\` and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled."
-            echo "**NONROOT** builds: YouTube \`app.morphe.android.youtube\` and YouTube Music \`app.morphe.android.apps.youtube.music\` (install a GmsCore/MicroG app separately to sign in), Gboard \`com.google.android.inputmethod.yudharn.latin\` (installs alongside stock Gboard). Non-root builds are signed with the build keystore; when no keystore secret is configured the signature changes per release, so uninstall the previous non-root build before updating."
+            echo "**NONROOT** builds: YouTube \`app.morphe.android.youtube\` and YouTube Music \`app.morphe.android.apps.youtube.music\` (sign in with the bundled MicroG Re below), Gboard \`com.google.android.inputmethod.yudharn.latin\` (installs alongside stock Gboard). Non-root builds are signed with the build keystore; when no keystore secret is configured the signature changes per release, so uninstall the previous non-root build before updating."
+            echo "MicroG Re \`$MICROG_ASSET\` is included in this release (newest build from [MorpheApp/MicroG-RE](https://github.com/MorpheApp/MicroG-RE/releases), for signing in on the non-root YouTube apps)."
             echo "Gboard ROOT + NONROOT are also published as a separate Gboard-only release."
             if [ "${SIGNATURE}" = "original" ]; then
               echo "ROOT APKs carry the original Google signature, so your account stays signed in across updates. Signature/digest verification has to be disabled on the device (CorePatch or similar)."
