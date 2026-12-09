@@ -1826,7 +1826,7 @@ jobs:
           PATCHED="$OUT"
           if [ "$SIGNATURE" = "original" ]; then PATCHED="out/unsigned.apk"; fi
 
-          ARGS=(patch -p bins/patches.mpp -d "GmsCore support" -d "Custom branding" -o "$PATCHED" -r out/result.json --continue-on-error)
+          ARGS=(patch -p bins/patches.mpp -e "Disable Play Store updates" -d "GmsCore support" -d "Custom branding" -o "$PATCHED" -r out/result.json --continue-on-error)
           if [ -n "$STRIPLIBS" ]; then ARGS+=(--striplibs "$STRIPLIBS"); fi
           if [ "$SIGNATURE" = "original" ]; then
             # Build unsigned, then put the stock APK's Google signing block back on it
@@ -1899,7 +1899,7 @@ jobs:
           # separate GmsCore/MicroG app). "Custom branding" stays disabled. Built
           # unsigned so "Check for updates" can be added like the ROOT build, then
           # aligned and signed with the build keystore.
-          ARGS=(patch -p bins/patches.mpp -d "Custom branding" -o "$PATCHED_NR" -r out/result-nonroot.json --continue-on-error --unsigned)
+          ARGS=(patch -p bins/patches.mpp -e "Disable Play Store updates" -d "Custom branding" -o "$PATCHED_NR" -r out/result-nonroot.json --continue-on-error --unsigned)
           if [ -n "$STRIPLIBS" ]; then ARGS+=(--striplibs "$STRIPLIBS"); fi
           java -jar bins/morphe.jar "${ARGS[@]}" "${{ steps.apk.outputs.file }}"
 
@@ -1995,6 +1995,7 @@ jobs:
             if [ -n "$PKG_NR" ]; then
               echo "NONROOT package: \`$PKG_NR\` (\`GmsCore support\` on; install a GmsCore/MicroG app separately to sign in)."
             fi
+            echo "Play Store updates are disabled in both builds (version code set to maximum), so the Play Store never auto-updates or downgrades them; update from this repo instead."
             if [ -n "$FAILED" ]; then
               echo; echo "⚠️ Patches that failed to apply:"; while read -r l; do echo "- $l"; done <<< "$FAILED"
             fi
@@ -2022,6 +2023,9 @@ jobs:
       PKG: com.google.android.inputmethod.latin
       # NONROOT build package (Package Rename option), installs beside stock Gboard
       NONROOT_PKG: com.google.android.inputmethod.yudharn.latin
+      # Morphe patches tag (YouTube apps bundle), only used for its universal
+      # "Disable Play Store updates" patch, which the Gboard bundle does not have
+      MORPHE_PATCH_TAG: ${{ needs.plan.outputs.patch_tag }}
       PATCH_REPO: jasonwu1994/Gboard-patches
       # Title of the menu entry in Gboard settings and of the patches page
       PAGE_TITLE: "Patches - Build By Yudharn"
@@ -2077,6 +2081,11 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/bins"
           gh release download "$PATCH_TAG" -R "$PATCH_REPO" -p '*.mpp' -O patches.mpp
+          # The Gboard bundle has no "Disable Play Store updates" patch, so also fetch
+          # the Morphe bundle and enable only that universal patch from it. Non-fatal:
+          # the Gboard builds then simply skip disabling Play Store updates.
+          gh release download "$MORPHE_PATCH_TAG" -R MorpheApp/morphe-patches -p '*.mpp' -O morphe-patches.mpp \
+            || echo "::warning::Could not download Morphe patches $MORPHE_PATCH_TAG; Gboard Play Store update disabling will be skipped"
 
           # Which Morphe CLI to patch with. A newer morphe-patcher inside the CLI can break patches
           # built for an older one, so first take the newest CLI release whose morphe-patcher has the
@@ -2427,6 +2436,15 @@ jobs:
           FINAL="$RUNNER_TEMP/out/$APK_NAME"
 
           # -d "Package Rename": keep the official package name. Unsigned, then Google's signing block is restored.
+          # "Disable Play Store updates" is passed as a second bundle (Morphe patches)
+          # with only that patch enabled; its other universal patches stay off and its
+          # app-specific ones are filtered out as incompatible with Gboard.
+          DISABLE_ARGS=()
+          if [ -f "$RUNNER_TEMP/bins/morphe-patches.mpp" ]; then
+            DISABLE_ARGS=(-p "$RUNNER_TEMP/bins/morphe-patches.mpp" -e "Disable Play Store updates")
+          else
+            echo "::warning::Morphe patches bundle missing; Gboard builds will not disable Play Store updates"
+          fi
           # Try each Morphe CLI from the order above until one applies every patch.
           CLI_USED=""
           while read -r t; do
@@ -2435,7 +2453,8 @@ jobs:
               -O "$RUNNER_TEMP/bins/morphe.jar" --clobber || { echo "::warning::Cannot download Morphe CLI $t"; continue; }
             rm -f "$PATCHED"
             if java -jar "$RUNNER_TEMP/bins/morphe.jar" patch -p "$RUNNER_TEMP/bins/patches.mpp" \
-                 -r "$RUNNER_TEMP/result.json" -d "Package Rename" --unsigned -o "$PATCHED" "$STOCK" \
+                 -d "Package Rename" "${DISABLE_ARGS[@]}" \
+                 -r "$RUNNER_TEMP/result.json" --unsigned -o "$PATCHED" "$STOCK" \
                && [ -f "$PATCHED" ]; then
               CLI_USED="$t"; break
             fi
@@ -2580,7 +2599,7 @@ jobs:
           FINAL_NR="$RUNNER_TEMP/out/$APK_NAME_NONROOT"
           rm -f "$PATCHED_NR"
           java -jar "$RUNNER_TEMP/bins/morphe.jar" patch -p "$RUNNER_TEMP/bins/patches.mpp" \
-            -O "package_name=$NONROOT_PKG" -e "Package Rename" \
+            -O "package_name=$NONROOT_PKG" -e "Package Rename" "${DISABLE_ARGS[@]}" \
             -r "$RUNNER_TEMP/result-nonroot.json" --unsigned -o "$PATCHED_NR" "$STOCK"
           python3 -I "$RUNNER_TEMP/bins/gboard_gap_patch.py" "$PATCHED_NR"
           "$TOOLS/zipalign" -f -P 16 4 "$PATCHED_NR" "$PATCHED_NR.aligned" 2>/dev/null \
@@ -2623,6 +2642,7 @@ jobs:
             echo "Patches $PATCH_TAG by [jasonwu1994](https://github.com/$PATCH_REPO), build by Yudharn (Morphe CLI $CLI_USED)."
             echo "Settings entry: **$PAGE_TITLE**"
             echo "Both builds remove the empty navigation-bar band under the keyboard: the bottom key row extends to the screen edge."
+            echo "Play Store updates are disabled in both builds (version code set to maximum), so the Play Store never auto-updates or downgrades them; update from this repo instead."
             echo "A separate Gboard-only release with both APKs is published alongside this release."
           } > "$RUNNER_TEMP/out/gboard.md"
           echo "built" > "$RUNNER_TEMP/out/gboard.status"
