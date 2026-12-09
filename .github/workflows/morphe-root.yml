@@ -4,9 +4,11 @@ name: Morphe YouTube + YouTube Music + Gboard (Root)
 #  1. Fetch the latest Morphe CLI + Morphe patches (dev or stable channel)
 #  2. For each app: find the newest version SUPPORTED by those patches
 #  3. Download the stock APK (APKPure via apkeep, or from apk_url)
-#  4. Patch WITHOUT "GmsCore support" -> original package name (no MicroG)
+#  4. Patch each app twice: ROOT (original package, no MicroG) and NONROOT
+#     (YouTube apps with "GmsCore support", Gboard with a renamed package)
 #  5. Upload to GitHub Releases (skipped if this version combo was already built)
-#  Gboard (root, jasonwu1994/Gboard-patches) is built by its own job and goes into the same release
+#  Gboard (jasonwu1994/Gboard-patches) is built by its own job and goes into the same
+#  release, plus a separate Gboard-only release holding its ROOT and NONROOT APKs
 
 on:
   workflow_dispatch:
@@ -1766,12 +1768,15 @@ jobs:
         run: |
           set -euo pipefail
           NAME="${APP// /-}-${{ steps.apk.outputs.version }}-Morphe-${PATCH_TAG#v}-ROOT.apk"
+          NAME_NR="${NAME%-ROOT.apk}-NONROOT.apk"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "name_nonroot=$NAME_NR" >> "$GITHUB_OUTPUT"
           mkdir -p out
           HAVE=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.assets[].name' 2>/dev/null || true)
-          if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$NAME" <<< "$HAVE"; then
-            echo "$NAME is already in the latest release, reusing it instead of rebuilding."
+          if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$NAME" <<< "$HAVE" && grep -qxF "$NAME_NR" <<< "$HAVE"; then
+            echo "$NAME and $NAME_NR are already in the latest release, reusing them instead of rebuilding."
             gh release download -R "$RELEASE_REPO" -p "$NAME" -D out --clobber
+            gh release download -R "$RELEASE_REPO" -p "$NAME_NR" -D out --clobber
             echo "reused" > "out/$TAG_PREFIX.status"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
@@ -1869,20 +1874,128 @@ jobs:
           sha256sum "$OUT"
           echo "out=$OUT" >> "$GITHUB_OUTPUT"
 
+      - name: Patch ${{ matrix.app }} (NONROOT, GmsCore)
+        if: steps.check.outputs.skip != 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEYSTORE_ENTRY_PASSWORD: ${{ secrets.KEYSTORE_ENTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          OUT_NR="out/${{ steps.check.outputs.name_nonroot }}"
+          PATCHED_NR="out/unsigned-nonroot.apk"
+
+          # NONROOT: "GmsCore support" stays enabled (renamed package, works with a
+          # separate GmsCore/MicroG app). "Custom branding" stays disabled. Built
+          # unsigned so "Check for updates" can be added like the ROOT build, then
+          # aligned and signed with the build keystore.
+          ARGS=(patch -p bins/patches.mpp -d "Custom branding" -o "$PATCHED_NR" -r out/result-nonroot.json --continue-on-error --unsigned)
+          if [ -n "$STRIPLIBS" ]; then ARGS+=(--striplibs "$STRIPLIBS"); fi
+          java -jar bins/morphe.jar "${ARGS[@]}" "${{ steps.apk.outputs.file }}"
+
+          AAPT2=$(find "${ANDROID_HOME:-/nonexistent}/build-tools" -name aapt2 -type f 2>/dev/null | sort -V | tail -n1 || true)
+          ICON_ID=""
+          if [ -n "$AAPT2" ]; then
+            ICON_ID=$("$AAPT2" dump resources "$PATCHED_NR" 2>/dev/null \
+              | sed -n 's#^ *resource \(0x[0-9a-fA-F]*\) drawable/morphe_settings_arrow_time\( .*\)\{0,1\}$#\1#p' | head -n1 || true)
+          fi
+          rc=0
+          ENTRY_LOG=$(python3 -I bins/add_settings_entry.py "$PATCHED_NR" "$ICON_ID") || rc=$?
+          echo "$ENTRY_LOG"
+          if [ "$rc" = 0 ]; then
+            echo "Check for updates added to the non-root build (icon: ${ICON_ID:-none})"
+            if [ -n "$AAPT2" ]; then
+              while read -r f; do
+                "$AAPT2" dump xmltree --file "$f" "$PATCHED_NR" | grep -q 'yudharn_check_updates' \
+                  || { echo "::error::$f is unreadable after adding Check for updates"; exit 1; }
+              done < <(sed -n 's/^changed: //p' <<< "$ENTRY_LOG")
+            fi
+          elif [ "$rc" = 2 ]; then
+            echo "::warning::Morphe's entry is not in the app settings, so Check for updates was not added to the non-root build"
+          else
+            echo "::error::Adding Check for updates to the non-root build failed"; exit 1
+          fi
+
+          ZIPALIGN=$(find "${ANDROID_HOME:-/nonexistent}/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n1 || true)
+          [ -n "$ZIPALIGN" ] || { echo "::error::zipalign not found in the Android SDK"; exit 1; }
+          "$ZIPALIGN" -f -P 16 4 "$PATCHED_NR" "$PATCHED_NR.aligned" 2>/dev/null || "$ZIPALIGN" -f -p 4 "$PATCHED_NR" "$PATCHED_NR.aligned"
+          mv -f "$PATCHED_NR.aligned" "$PATCHED_NR"
+
+          # Sign with the keystore from secrets when there is one; otherwise a fresh
+          # key (the signature then changes every release, so the previous non-root
+          # build has to be uninstalled before updating - see the release notes).
+          APKSIGNER=$(find "${ANDROID_HOME:-/nonexistent}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)
+          [ -n "$APKSIGNER" ] || { echo "::error::apksigner not found in the Android SDK"; exit 1; }
+          KS_FILE="$RUNNER_TEMP/morphe.keystore"
+          KS_ALIAS="${KEYSTORE_ALIAS:-Morphe}"
+          KS_PASS="${KEYSTORE_PASSWORD:-}"
+          KS_ENTRY_PASS="${KEYSTORE_ENTRY_PASSWORD:-$KS_PASS}"
+          if [ ! -s "$KS_FILE" ] && [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+          fi
+          if [ ! -s "$KS_FILE" ]; then
+            KS_FILE="$RUNNER_TEMP/yudharn-nonroot.keystore"
+            KS_ALIAS="yudharn"; KS_PASS="yudharn-nonroot"; KS_ENTRY_PASS="$KS_PASS"
+            rm -f "$KS_FILE"
+            keytool -genkeypair -keystore "$KS_FILE" -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$KS_PASS" -keypass "$KS_ENTRY_PASS" \
+              -dname "CN=Yudharn" >/dev/null 2>&1 \
+              || { echo "::error::Generating a signing keystore failed"; exit 1; }
+            echo "::warning::NONROOT $APP signed with a fresh key: users must uninstall the previous non-root build before updating. Set the KEYSTORE_* secrets for a stable signature."
+          fi
+          "$APKSIGNER" sign --ks "$KS_FILE" --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_ENTRY_PASS" \
+            --v1-signing-enabled false --v4-signing-enabled false \
+            --out "$OUT_NR" "$PATCHED_NR"
+          rm -f "$PATCHED_NR"
+
+          [ -f "$OUT_NR" ] || { echo "::error::Patched non-root APK not found"; exit 1; }
+          python3 -I bins/test_zip.py "$OUT_NR" || { echo "::error::Patched non-root APK is corrupted"; exit 1; }
+          python3 -I bins/check_align.py "$OUT_NR" || { echo "::error::Patched non-root APK is not aligned, Android would refuse to install it"; exit 1; }
+          python3 -I bins/has_arch.py "$OUT_NR" "$REQ_ARCH" \
+            || { echo "::error::Patched non-root APK is missing native libs for $REQ_ARCH"; exit 1; }
+          if [ -n "$AAPT2" ]; then
+            case "$TAG_PREFIX" in
+              youtube) EXPECTED_PKG="app.morphe.android.youtube" ;;
+              music)   EXPECTED_PKG="app.morphe.android.apps.youtube.music" ;;
+              *)       EXPECTED_PKG="" ;;
+            esac
+            if [ -n "$EXPECTED_PKG" ]; then
+              GOT_PKG=$("$AAPT2" dump badging "$OUT_NR" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+              [ "$GOT_PKG" = "$EXPECTED_PKG" ] || { echo "::error::Non-root $APP has wrong package: $GOT_PKG (expected $EXPECTED_PKG)"; exit 1; }
+              echo "Non-root package OK: $GOT_PKG"
+            fi
+          fi
+          sha256sum "$OUT_NR"
+
       - name: Write release notes for ${{ matrix.app }}
         if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
           FAILED=$(jq -r '.failedPatches[]? | (.name // .patchName // tostring)' out/result.json 2>/dev/null || true)
+          FAILED_NR=$(jq -r '.failedPatches[]? | (.name // .patchName // tostring)' out/result-nonroot.json 2>/dev/null || true)
+          case "$TAG_PREFIX" in
+            youtube) PKG_NR="app.morphe.android.youtube" ;;
+            music)   PKG_NR="app.morphe.android.apps.youtube.music" ;;
+            *)       PKG_NR="" ;;
+          esac
           {
             echo "### $APP ${{ steps.apk.outputs.version }}"
-            echo "Package: \`$PKG\`"
+            echo "ROOT package: \`$PKG\` (original, no MicroG, original Google signature with signature=original)."
+            if [ -n "$PKG_NR" ]; then
+              echo "NONROOT package: \`$PKG_NR\` (\`GmsCore support\` on; install a GmsCore/MicroG app separately to sign in)."
+            fi
             if [ -n "$FAILED" ]; then
               echo; echo "⚠️ Patches that failed to apply:"; while read -r l; do echo "- $l"; done <<< "$FAILED"
             fi
+            if [ -n "$FAILED_NR" ]; then
+              echo; echo "⚠️ Non-root build: patches that failed to apply:"; while read -r l; do echo "- $l"; done <<< "$FAILED_NR"
+            fi
           } > "out/$TAG_PREFIX.md"
           echo "built" > "out/$TAG_PREFIX.status"
-          rm -f out/result.json
+          rm -f out/result.json out/result-nonroot.json
 
       - name: Upload ${{ matrix.app }}
         uses: actions/upload-artifact@v7
@@ -1899,6 +2012,8 @@ jobs:
     name: Gboard
     env:
       PKG: com.google.android.inputmethod.latin
+      # NONROOT build package (Package Rename option), installs beside stock Gboard
+      NONROOT_PKG: com.google.android.inputmethod.yudharn.latin
       PATCH_REPO: jasonwu1994/Gboard-patches
       # Title of the menu entry in Gboard settings and of the patches page
       PAGE_TITLE: "Patches - Build By Yudharn"
@@ -1926,6 +2041,7 @@ jobs:
             echo "PATCH_TAG=$PATCH_TAG"
             echo "VERSION=$VERSION"
             echo "APK_NAME=Gboard-${VERSION%%-*}-Morphe-${PATCH_TAG#v}-ROOT.apk"
+            echo "APK_NAME_NONROOT=Gboard-${VERSION%%-*}-Morphe-${PATCH_TAG#v}-NONROOT.apk"
           } >> "$GITHUB_ENV"
           echo "Patches $PATCH_TAG -> Gboard $VERSION"
 
@@ -1937,9 +2053,10 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/out"
           HAVE=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.assets[].name' 2>/dev/null || true)
-          if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$APK_NAME" <<< "$HAVE"; then
-            echo "$APK_NAME is already in the latest release, reusing it instead of rebuilding."
+          if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$APK_NAME" <<< "$HAVE" && grep -qxF "$APK_NAME_NONROOT" <<< "$HAVE"; then
+            echo "$APK_NAME and $APK_NAME_NONROOT are already in the latest release, reusing them instead of rebuilding."
             gh release download -R "$RELEASE_REPO" -p "$APK_NAME" -D "$RUNNER_TEMP/out" --clobber
+            gh release download -R "$RELEASE_REPO" -p "$APK_NAME_NONROOT" -D "$RUNNER_TEMP/out" --clobber
             echo "reused" > "$RUNNER_TEMP/out/gboard.status"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
@@ -2286,8 +2403,13 @@ jobs:
               main()
           PY
 
-      - name: Patch Gboard (root)
+      - name: Patch Gboard (root + non-root)
         if: steps.check.outputs.skip != 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEYSTORE_ENTRY_PASSWORD: ${{ secrets.KEYSTORE_ENTRY_PASSWORD }}
         run: |
           set -euo pipefail
           export MORPHE_DATA_DIR="$RUNNER_TEMP/morphe-data"
@@ -2322,7 +2444,7 @@ jobs:
           # "navbar over input window" condition is true. Replacing that branch with
           # a nop always leaves the padding at 0, so the bottom key row extends into
           # the area. Version-specific: skip with a warning if the code has moved.
-          python3 - "$PATCHED" <<'PY'
+          cat > "$RUNNER_TEMP/bins/gboard_gap_patch.py" <<'PY'
           import os
           import re
           import shutil
@@ -2430,6 +2552,7 @@ jobs:
           finally:
               shutil.rmtree(work, ignore_errors=True)
           PY
+          python3 -I "$RUNNER_TEMP/bins/gboard_gap_patch.py" "$PATCHED"
 
           # --unsigned also skips zip alignment, so align before restoring the signing block
           TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
@@ -2441,16 +2564,58 @@ jobs:
           [ "$GOT_PKG" = "$PKG" ] || { echo "::error::Wrong package: $GOT_PKG"; exit 1; }
           sha256sum "$FINAL"
 
+          # NONROOT build: same patches, but "Package Rename" stays enabled with the
+          # custom package (installs beside stock Gboard). Reuses the Morphe CLI that
+          # just patched the ROOT build. Built unsigned so the gap fix above can be
+          # applied too, then aligned and signed with the build keystore.
+          PATCHED_NR="$RUNNER_TEMP/unsigned-nonroot-gboard.apk"
+          FINAL_NR="$RUNNER_TEMP/out/$APK_NAME_NONROOT"
+          rm -f "$PATCHED_NR"
+          java -jar "$RUNNER_TEMP/bins/morphe.jar" patch -p "$RUNNER_TEMP/bins/patches.mpp" \
+            -O "package_name=$NONROOT_PKG" -e "Package Rename" \
+            -r "$RUNNER_TEMP/result-nonroot.json" --unsigned -o "$PATCHED_NR" "$STOCK"
+          python3 -I "$RUNNER_TEMP/bins/gboard_gap_patch.py" "$PATCHED_NR"
+          "$TOOLS/zipalign" -f -P 16 4 "$PATCHED_NR" "$PATCHED_NR.aligned" 2>/dev/null \
+            || "$TOOLS/zipalign" -f -p 4 "$PATCHED_NR" "$PATCHED_NR.aligned"
+
+          KS_FILE="$RUNNER_TEMP/morphe.keystore"
+          KS_ALIAS="${KEYSTORE_ALIAS:-Morphe}"
+          KS_PASS="${KEYSTORE_PASSWORD:-}"
+          KS_ENTRY_PASS="${KEYSTORE_ENTRY_PASSWORD:-$KS_PASS}"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+            echo "NONROOT: signing with the keystore from secrets."
+          else
+            KS_FILE="$RUNNER_TEMP/yudharn-gboard-nonroot.keystore"
+            KS_ALIAS="yudharn"; KS_PASS="yudharn-gboard-nonroot"; KS_ENTRY_PASS="$KS_PASS"
+            rm -f "$KS_FILE"
+            keytool -genkeypair -keystore "$KS_FILE" -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$KS_PASS" -keypass "$KS_ENTRY_PASS" \
+              -dname "CN=Yudharn" >/dev/null 2>&1 \
+              || { echo "::error::Generating a signing keystore failed"; exit 1; }
+            echo "::warning::NONROOT Gboard signed with a fresh key: users must uninstall the previous non-root build before updating. Set the KEYSTORE_* secrets for a stable signature."
+          fi
+          "$TOOLS/apksigner" sign --ks "$KS_FILE" --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_ENTRY_PASS" \
+            --v1-signing-enabled false --v4-signing-enabled false \
+            --out "$FINAL_NR" "$PATCHED_NR.aligned"
+          "$TOOLS/zipalign" -c 4 "$FINAL_NR" || { echo "::error::Non-root Gboard is not aligned"; exit 1; }
+          GOT_PKG=$("$TOOLS/aapt2" dump badging "$FINAL_NR" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          [ "$GOT_PKG" = "$NONROOT_PKG" ] || { echo "::error::Wrong non-root package: $GOT_PKG (expected $NONROOT_PKG)"; exit 1; }
+          echo "Non-root Gboard package OK: $GOT_PKG"
+          sha256sum "$FINAL_NR"
+
       - name: Write release notes for Gboard
         if: steps.check.outputs.skip != 'true'
         run: |
           {
             echo "### Gboard $VERSION"
-            echo "Package: \`$PKG\`"
+            echo "ROOT package: \`$PKG\` (original Google signature, CorePatch needed, replaces stock Gboard)."
+            echo "NONROOT package: \`$NONROOT_PKG\` (installs alongside stock Gboard, no root/CorePatch needed)."
             echo "Patches $PATCH_TAG by [jasonwu1994](https://github.com/$PATCH_REPO), build by Yudharn (Morphe CLI $CLI_USED)."
             echo "Settings entry: **$PAGE_TITLE**"
-            echo "The empty navigation-bar band under the keyboard is removed: the bottom key row extends to the screen edge."
-            echo "Original Google signature (CorePatch needed)."
+            echo "Both builds remove the empty navigation-bar band under the keyboard: the bottom key row extends to the screen edge."
+            echo "A separate Gboard-only release with both APKs is published alongside this release."
           } > "$RUNNER_TEMP/out/gboard.md"
           echo "built" > "$RUNNER_TEMP/out/gboard.status"
 
@@ -2476,7 +2641,7 @@ jobs:
           merge-multiple: true
           path: out
 
-      - name: Create one release for both apps
+      - name: Create releases (combined + Gboard-only)
         env:
           GH_TOKEN: ${{ secrets.MORPHE_PAT }}
         run: |
@@ -2491,7 +2656,7 @@ jobs:
 
           # An app that wasn't built this run (not selected, or its build failed)
           # is carried over from the latest release so the release always has all of them.
-          for pat in 'YouTube-[0-9]*' 'YouTube-Music-*' 'Gboard-*-ROOT'; do
+          for pat in 'YouTube-[0-9]*-ROOT' 'YouTube-[0-9]*-NONROOT' 'YouTube-Music-*-ROOT' 'YouTube-Music-*-NONROOT' 'Gboard-*-ROOT' 'Gboard-*-NONROOT'; do
             if ! compgen -G "$pat.apk" >/dev/null; then
               gh release download -R "$RELEASE_REPO" -p "$pat.apk" -D . 2>/dev/null \
                 && echo "Carried over $pat from the latest release" \
@@ -2510,7 +2675,7 @@ jobs:
           if [ -n "$YT" ]; then TAG="$TAG-yt-$YT"; TITLE="YouTube $YT"; fi
           if [ -n "$YTM" ]; then TAG="$TAG-ytm-$YTM"; TITLE="${TITLE:+$TITLE & }YouTube Music $YTM"; fi
           if [ -n "$GB" ]; then TAG="$TAG-gb-$GB-p$GBP"; TITLE="${TITLE:+$TITLE & }Gboard $GB"; fi
-          TITLE="$TITLE · Morphe $PATCH_TAG (Root)"
+          TITLE="$TITLE · Morphe $PATCH_TAG (Root + NonRoot)"
 
           {
             echo "**Morphe patches (YouTube apps)** $PATCH_TAG · CLI $CLI_TAG"
@@ -2519,11 +2684,13 @@ jobs:
             echo
             echo "YouTube and YouTube Music check this repo on start and offer the new build when there is one."
             echo
-            echo "Root builds. YouTube apps are without MicroG: \`GmsCore support\` and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled. Package names stay original."
+            echo "**ROOT** builds keep the original package names. YouTube apps are without MicroG: \`GmsCore support\` and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled."
+            echo "**NONROOT** builds: YouTube \`app.morphe.android.youtube\` and YouTube Music \`app.morphe.android.apps.youtube.music\` (install a GmsCore/MicroG app separately to sign in), Gboard \`com.google.android.inputmethod.yudharn.latin\` (installs alongside stock Gboard). Non-root builds are signed with the build keystore; when no keystore secret is configured the signature changes per release, so uninstall the previous non-root build before updating."
+            echo "Gboard ROOT + NONROOT are also published as a separate Gboard-only release."
             if [ "${SIGNATURE}" = "original" ]; then
-              echo "The APKs carry the original Google signature, so your account stays signed in across updates. Signature/digest verification has to be disabled on the device (CorePatch or similar)."
+              echo "ROOT APKs carry the original Google signature, so your account stays signed in across updates. Signature/digest verification has to be disabled on the device (CorePatch or similar)."
             else
-              echo "Signed with a custom keystore. Install over the stock apps with signature verification disabled."
+              echo "ROOT APKs are signed with a custom keystore. Install over the stock apps with signature verification disabled."
             fi
             echo
             echo "Native libs (YouTube apps): ${STRIPLIBS:-all architectures}"
@@ -2546,4 +2713,35 @@ jobs:
           gh release create "$TAG" -R "$RELEASE_REPO" --latest \
             --title "$TITLE" --notes-file notes.md \
             ./*.apk
+
+          # Separate Gboard-only release holding both Gboard variants. Kept out of
+          # "latest" (--latest=false) so the YouTube apps' update check still points
+          # at the combined release above.
+          if [ -f gboard.status ] && [ "$(cat gboard.status)" = "built" ]; then
+            GBROOT=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 || true)
+            GBNONROOT=$(compgen -G 'Gboard-*-NONROOT.apk' | head -n1 || true)
+            if [ -n "$GBROOT" ] && [ -n "$GBNONROOT" ] && [ -n "$GB" ]; then
+              GTAG="gboard-${GB}-morphe-${GBP}-root-nonroot"
+              {
+                echo "Gboard $GB · Morphe $GBP — Root + NonRoot"
+                echo
+                echo "- **ROOT** \`$GBROOT\`: package \`com.google.android.inputmethod.latin\`, original Google signature (CorePatch needed, replaces stock Gboard)."
+                echo "- **NONROOT** \`$GBNONROOT\`: package \`com.google.android.inputmethod.yudharn.latin\`, installs alongside stock Gboard, no root/CorePatch needed."
+                echo "- Both builds remove the empty navigation-bar band under the keyboard."
+                echo
+                echo "### SHA-256"
+                echo '```'
+                sha256sum "$GBROOT" "$GBNONROOT"
+                echo '```'
+              } > gboard-only-notes.md
+              gh release delete "$GTAG" -R "$RELEASE_REPO" --yes --cleanup-tag 2>/dev/null || true
+              gh release create "$GTAG" -R "$RELEASE_REPO" --latest=false \
+                --title "Gboard $GB · Morphe $GBP (Root + NonRoot)" --notes-file gboard-only-notes.md \
+                "$GBROOT" "$GBNONROOT"
+            else
+              echo "::warning::Gboard-only release skipped: ROOT='$GBROOT' NONROOT='$GBNONROOT' GB='$GB'"
+            fi
+          else
+            echo "Gboard was not built this run; no separate Gboard-only release."
+          fi
             
