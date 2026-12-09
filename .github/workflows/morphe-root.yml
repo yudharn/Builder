@@ -1023,11 +1023,19 @@ jobs:
                   }
 
                   static App of(String pkg) {
+                      // The asset pattern is variant-specific: ROOT installs must be
+                      // offered the ROOT APK and NONROOT installs the NONROOT APK.
                       if ("com.google.android.youtube".equals(pkg)) {
-                          return new App("yt", "^YouTube-[0-9].*\\.apk$", "YouTube");
+                          return new App("yt", "^YouTube-[0-9].*-ROOT\\.apk$", "YouTube");
+                      }
+                      if ("app.morphe.android.youtube".equals(pkg)) {
+                          return new App("yt", "^YouTube-[0-9].*-NONROOT\\.apk$", "YouTube");
                       }
                       if ("com.google.android.apps.youtube.music".equals(pkg)) {
-                          return new App("ytm", "^YouTube-Music-.*\\.apk$", "YouTube Music");
+                          return new App("ytm", "^YouTube-Music-.*-ROOT\\.apk$", "YouTube Music");
+                      }
+                      if ("app.morphe.android.apps.youtube.music".equals(pkg)) {
+                          return new App("ytm", "^YouTube-Music-.*-NONROOT\\.apk$", "YouTube Music");
                       }
                       return null;
                   }
