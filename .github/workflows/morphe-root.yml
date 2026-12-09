@@ -2284,6 +2284,544 @@ jobs:
               main()
           PY
 
+      - name: Build the Gboard update checker
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          # Checker shown by Gboard's "Check for updates" settings entry (above the
+          # Patches entry). Adapted from the YouTube/Music update check: it compares
+          # the latest release's Gboard and Gboard-patches versions and offers the
+          # ROOT or NONROOT APK matching the installed package.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq smali >/dev/null
+          PLATFORM=$(find "$ANDROID_HOME/platforms" -mindepth 1 -maxdepth 1 -name 'android-*' | sort -V | tail -n1)
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          SRC="$RUNNER_TEMP/gbuc/src/dev/jason/gboardpatches/extension/updatecheck"
+          mkdir -p "$SRC" "$RUNNER_TEMP/gbuc/classes" "$RUNNER_TEMP/gbuc/smali"
+          cat > "$SRC/YudharnUpdateCheck.java" <<'JAVA'
+          package dev.jason.gboardpatches.extension.updatecheck;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.DownloadManager;
+          import android.content.Context;
+          import android.content.DialogInterface;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.ColorDrawable;
+          import android.net.Uri;
+          import android.os.Environment;
+          import android.text.SpannableStringBuilder;
+          import android.text.Spanned;
+          import android.text.method.LinkMovementMethod;
+          import android.text.style.ClickableSpan;
+          import android.util.Log;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /**
+           * Checks the latest GitHub release of the build repo and offers the new APK when it holds a
+           * newer build of this app (newer app version, or the same app version built with newer patches).
+           * <p>
+           * Runs on demand from the "Check for updates" entry above the Patches entry in
+           * Gboard's own settings (the patches settings activity handles it).
+           */
+          public final class YudharnUpdateCheck {
+              private static final String TAG = "YudharnUpdateCheck";
+              /** Replaced at build time with the release repo, e.g. "yudharn/YouTube-Patched". */
+              private static final String REPO = "@RELEASE_REPO@";
+              private static final String PREFS = "yudharn_update_check";
+              private static final String PREF_SKIPPED = "skipped_tag";
+              private static final String PREF_LAST_CHECK = "last_check";
+              /** Intent data of the "Check for updates" entry in the app settings (add_settings_entry.py). */
+              private static final String CHECK_INTENT = "yudharn_check_updates";
+              /** At most one automatic GitHub request per this interval, however often the app is opened. */
+              private static final long CHECK_INTERVAL_MS = 30 * 60 * 1000L;
+
+              private static volatile boolean running;
+
+              private YudharnUpdateCheck() {
+              }
+
+              /** Which build of the release belongs to the running app. */
+              private static final class App {
+                  final String key;
+                  final String assetPattern;
+                  final String name;
+
+                  App(String key, String assetPattern, String name) {
+                      this.key = key;
+                      this.assetPattern = assetPattern;
+                      this.name = name;
+                  }
+
+                  static App of(String pkg) {
+                      // The asset pattern is variant-specific: ROOT installs must be
+                      // offered the ROOT APK and NONROOT installs the NONROOT APK.
+                      if ("com.google.android.inputmethod.latin".equals(pkg)) {
+                          return new App("gb", "^Gboard-.*-ROOT\\.apk$", "Gboard");
+                      }
+                      if ("com.google.android.inputmethod.yudharn.latin".equals(pkg)) {
+                          return new App("gb", "^Gboard-.*-NONROOT\\.apk$", "Gboard");
+                      }
+
+                      return null;
+                  }
+              }
+
+              private static final class Update {
+                  App app;
+                  String tag;
+                  String releaseUrl;
+                  String assetName;
+                  String assetUrl;
+                  long assetSize;
+                  String remoteVersion;
+                  String installedVersion;
+                  String remotePatches;
+                  String installedPatches;
+                  boolean newer;
+                  boolean skipped;
+                  /** Set when the check could not tell whether there is an update. */
+                  String error;
+              }
+
+              // ---------------------------------------------------------------------------------------
+              // Automatic check
+              // ---------------------------------------------------------------------------------------
+
+              /**
+               * Called from the app's main activity every time it is created (replaces Morphe's patches
+               * update notice). Checks again on every app start once CHECK_INTERVAL_MS has passed, so
+               * "Later" brings the dialog back on a later start and a newer release is always offered.
+               */
+              public static void check(final Activity activity) {
+                  try {
+                      if (running) return;
+                      final App app = App.of(activity.getPackageName());
+                      if (app == null) return;
+                      final SharedPreferences prefs = prefs(activity);
+                      final long now = System.currentTimeMillis();
+                      long last = prefs.getLong(PREF_LAST_CHECK, 0);
+                      if (last > now) last = 0; // clock moved back
+                      if (now - last < CHECK_INTERVAL_MS) return;
+                      running = true;
+
+                      new Thread(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  final Update u = fetch(activity, app);
+                                  prefs.edit().putLong(PREF_LAST_CHECK, now).apply();
+                                  if (u.error != null || !u.newer || u.skipped) return;
+                                  activity.runOnUiThread(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          showUpdateDialog(activity, u);
+                                      }
+                                  });
+                              } catch (Throwable t) {
+                                  Log.w(TAG, "Update check failed", t);
+                              } finally {
+                                  running = false;
+                              }
+                          }
+                      }, TAG).start();
+                  } catch (Throwable t) {
+                      running = false;
+                      Log.w(TAG, "Update check failed", t);
+                  }
+              }
+
+              // ---------------------------------------------------------------------------------------
+              // "Check for updates" in the app settings, below Morphe's entry
+              // ---------------------------------------------------------------------------------------
+
+              /**
+               * Called first thing when Morphe's settings activity starts. The "Check for updates" entry
+               * added below Morphe's entry in the app settings opens that same activity with the data
+               * CHECK_INTENT. Then this runs the check on a transparent activity, so the result shows as a
+               * dialog over the app settings, and the activity closes with the dialog.
+               *
+               * @return true if the intent was ours and the Morphe settings must not be shown.
+               */
+              public static boolean handleSettingsIntent(final Activity activity) {
+                  try {
+                      Intent intent = activity.getIntent();
+                      if (intent == null || !CHECK_INTENT.equals(intent.getDataString())) return false;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+                  try {
+                      App app = App.of(activity.getPackageName());
+                      if (app == null) {
+                          close(activity);
+                          return true;
+                      }
+                      makeTransparent(activity);
+                      checkNow(activity, app);
+                  } catch (Throwable t) {
+                      Log.w(TAG, "Update check failed", t);
+                      close(activity);
+                  }
+                  return true;
+              }
+
+              /** Manual check: ignores the interval and "Skip this version", and always reports back. */
+              private static void checkNow(final Activity activity, final App app) {
+                  if (running) {
+                      Toast.makeText(activity, "Already checking for updates…", Toast.LENGTH_SHORT).show();
+                      close(activity);
+                      return;
+                  }
+                  running = true;
+
+                  final AlertDialog progress = new AlertDialog.Builder(activity)
+                          .setMessage("Checking for updates…")
+                          .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                              @Override
+                              public void onCancel(DialogInterface d) {
+                                  close(activity);
+                              }
+                          })
+                          .show();
+
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          Update u = null;
+                          String failure = null;
+                          try {
+                              u = fetch(activity, app);
+                              if (u.error == null) {
+                                  prefs(activity).edit().putLong(PREF_LAST_CHECK, System.currentTimeMillis()).apply();
+                              }
+                          } catch (Throwable t) {
+                              Log.w(TAG, "Update check failed", t);
+                              failure = "Could not reach GitHub. Check your internet connection and try again.";
+                          } finally {
+                              running = false;
+                          }
+                          final Update result = u;
+                          final String message = failure != null ? failure : u.error;
+                          activity.runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  // Cancelled with the back button: the activity is already closing.
+                                  if (activity.isFinishing() || !progress.isShowing()) return;
+                                  progress.dismiss();
+                                  AlertDialog shown;
+                                  if (message != null) {
+                                      shown = showInfoDialog(activity, "Couldn't check for updates", message, null);
+                                  } else if (result.newer) {
+                                      shown = showUpdateDialog(activity, result);
+                                  } else {
+                                      shown = showUpToDateDialog(activity, result);
+                                  }
+                                  if (shown == null) {
+                                      close(activity);
+                                  } else {
+                                      shown.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                                          @Override
+                                          public void onDismiss(DialogInterface d) {
+                                              close(activity);
+                                          }
+                                      });
+                                  }
+                              }
+                          });
+                      }
+                  }, TAG).start();
+              }
+
+              /** Shows the app settings behind the dialog instead of an empty screen (Android 11+). */
+              private static void makeTransparent(Activity activity) {
+                  try {
+                      activity.getWindow().setFormat(PixelFormat.TRANSLUCENT);
+                      activity.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                      activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                      // Activity.setTranslucent(boolean), public since API 30.
+                      Activity.class.getMethod("setTranslucent", boolean.class).invoke(activity, true);
+                  } catch (Throwable t) {
+                      Log.i(TAG, "Cannot make the activity transparent", t);
+                  }
+              }
+
+              private static void close(Activity activity) {
+                  try {
+                      if (!activity.isFinishing()) {
+                          activity.finish();
+                          activity.overridePendingTransition(0, 0);
+                      }
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              // ---------------------------------------------------------------------------------------
+              // GitHub
+              // ---------------------------------------------------------------------------------------
+
+              private static Update fetch(Context context, App app) throws Exception {
+                  Update u = new Update();
+                  u.app = app;
+
+                  HttpURLConnection c = (HttpURLConnection) new URL(
+                          "https://api.github.com/repos/" + REPO + "/releases/latest").openConnection();
+                  c.setConnectTimeout(8000);
+                  c.setReadTimeout(15000);
+                  c.setRequestProperty("Accept", "application/vnd.github+json");
+                  c.setRequestProperty("User-Agent", "YouTube-Patched-update-check");
+                  String body;
+                  try {
+                      int code = c.getResponseCode();
+                      if (code != 200) {
+                          Log.i(TAG, "GitHub answered " + code);
+                          u.error = (code == 403 || code == 429)
+                                  ? "GitHub is limiting requests from your network right now. Try again in a while."
+                                  : "GitHub answered with error " + code + ". Try again later.";
+                          return u;
+                      }
+                      body = read(c.getInputStream());
+                  } finally {
+                      c.disconnect();
+                  }
+
+                  JSONObject release = new JSONObject(body);
+                  u.tag = release.optString("tag_name", "");
+                  u.releaseUrl = release.optString("html_url", "https://github.com/" + REPO + "/releases/latest");
+
+                  // Tag: morphe-v<patches>-yt-<version>-ytm-<version>-gb-<version>-p<gboard patches>
+                  Matcher v = Pattern.compile("-" + app.key + "-([0-9.]+[0-9])").matcher(u.tag);
+                  Matcher p = Pattern.compile("-p([0-9]+(?:\\.[0-9]+)*(?:-dev\\.[0-9]+)?)$").matcher(u.tag);
+                  if (!v.find()) {
+                      u.error = "The latest release has no " + app.name + " build.";
+                      return u;
+                  }
+                  u.remoteVersion = v.group(1);
+                  u.remotePatches = p.find() ? p.group(1) : "";
+                  u.skipped = u.tag.equals(prefs(context).getString(PREF_SKIPPED, ""));
+
+                  u.installedVersion = installedVersion(context);
+                  u.installedPatches = installedPatchesVersion();
+
+                  int cmp = compareNumbers(u.remoteVersion, u.installedVersion);
+                  u.newer = cmp > 0
+                          || (cmp == 0 && !u.remotePatches.isEmpty() && !u.installedPatches.isEmpty()
+                          && comparePatches(u.remotePatches, u.installedPatches) > 0);
+
+                  JSONArray assets = release.optJSONArray("assets");
+                  Pattern wanted = Pattern.compile(app.assetPattern);
+                  for (int i = 0; assets != null && i < assets.length(); i++) {
+                      JSONObject a = assets.getJSONObject(i);
+                      String name = a.optString("name");
+                      if (wanted.matcher(name).find()) {
+                          u.assetName = name;
+                          u.assetUrl = a.optString("browser_download_url");
+                          u.assetSize = a.optLong("size");
+                          break;
+                      }
+                  }
+                  return u;
+              }
+
+              // ---------------------------------------------------------------------------------------
+              // Dialogs
+              // ---------------------------------------------------------------------------------------
+
+              private static AlertDialog showUpdateDialog(final Activity activity, final Update u) {
+                  if (activity.isFinishing()) return null;
+
+                  SpannableStringBuilder msg = new SpannableStringBuilder();
+                  msg.append("A new build of ").append(u.app.name).append(" is available.\n\n")
+                          .append("New: ").append(u.remoteVersion);
+                  if (!u.remotePatches.isEmpty()) msg.append(" (patches ").append(u.remotePatches).append(")");
+                  msg.append("\nInstalled: ").append(u.installedVersion);
+                  if (!u.installedPatches.isEmpty()) msg.append(" (patches ").append(u.installedPatches).append(")");
+                  if (u.assetSize > 0) msg.append("\n\nDownload size: ").append(String.valueOf(u.assetSize / (1024 * 1024))).append(" MB");
+                  appendReleaseLink(activity, msg, u.releaseUrl);
+
+                  AlertDialog.Builder b = new AlertDialog.Builder(activity)
+                          .setTitle("Update available")
+                          .setMessage(msg)
+                          .setNegativeButton("Later", null)
+                          .setNeutralButton("Skip this version", new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface d, int w) {
+                                  prefs(activity).edit().putString(PREF_SKIPPED, u.tag).apply();
+                              }
+                          })
+                          .setPositiveButton(u.assetUrl != null ? "Download" : "Open release", new DialogInterface.OnClickListener() {
+                              @Override
+                              public void onClick(DialogInterface d, int w) {
+                                  if (u.assetUrl != null) {
+                                      download(activity, u);
+                                  } else {
+                                      open(activity, u.releaseUrl);
+                                  }
+                              }
+                          });
+                  return linkify(b.show());
+              }
+
+              private static AlertDialog showUpToDateDialog(Activity activity, Update u) {
+                  StringBuilder s = new StringBuilder("You have the newest build of ").append(u.app.name).append(".\n\nInstalled: ")
+                          .append(u.installedVersion);
+                  if (!u.installedPatches.isEmpty()) s.append(" (patches ").append(u.installedPatches).append(")");
+                  s.append("\nLatest release: ").append(u.remoteVersion);
+                  if (!u.remotePatches.isEmpty()) s.append(" (patches ").append(u.remotePatches).append(")");
+                  return showInfoDialog(activity, "No update available", s.toString(), u.releaseUrl);
+              }
+
+              private static AlertDialog showInfoDialog(Activity activity, String title, String text, String releaseUrl) {
+                  SpannableStringBuilder msg = new SpannableStringBuilder(text);
+                  appendReleaseLink(activity, msg,
+                          releaseUrl != null ? releaseUrl : "https://github.com/" + REPO + "/releases/latest");
+                  return linkify(new AlertDialog.Builder(activity)
+                          .setTitle(title)
+                          .setMessage(msg)
+                          .setPositiveButton(android.R.string.ok, null)
+                          .show());
+              }
+
+              /** Tappable link to the release page (changes, patch version and SHA-256 of each APK). */
+              private static void appendReleaseLink(final Activity activity, SpannableStringBuilder msg, final String url) {
+                  msg.append("\n\nRelease notes: ");
+                  int start = msg.length();
+                  msg.append("github.com/").append(REPO);
+                  msg.setSpan(new ClickableSpan() {
+                      @Override
+                      public void onClick(View widget) {
+                          open(activity, url);
+                      }
+                  }, start, msg.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+              }
+
+              private static AlertDialog linkify(AlertDialog dialog) {
+                  TextView message = (TextView) dialog.findViewById(android.R.id.message);
+                  if (message != null) message.setMovementMethod(LinkMovementMethod.getInstance());
+                  return dialog;
+              }
+
+              /** Downloads with the system download manager: one stream, with a notification that opens the installer. */
+              private static void download(Activity activity, Update u) {
+                  try {
+                      DownloadManager dm = (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
+                      DownloadManager.Request r = new DownloadManager.Request(Uri.parse(u.assetUrl))
+                              .setTitle(u.assetName)
+                              .setDescription(u.app.name + " update")
+                              .setMimeType("application/vnd.android.package-archive")
+                              .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                              .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, u.assetName);
+                      dm.enqueue(r);
+                      Toast.makeText(activity, "Downloading " + u.assetName + ". Tap the notification when it's done to install.",
+                              Toast.LENGTH_LONG).show();
+                  } catch (Throwable t) {
+                      Log.w(TAG, "Download manager failed, opening the browser", t);
+                      open(activity, u.assetUrl);
+                  }
+              }
+
+              private static void open(Activity activity, String url) {
+                  try {
+                      activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Throwable t) {
+                      Log.w(TAG, "Cannot open " + url, t);
+                  }
+              }
+
+              // ---------------------------------------------------------------------------------------
+              // Helpers
+              // ---------------------------------------------------------------------------------------
+
+              private static SharedPreferences prefs(Context context) {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              private static String installedVersion(Context context) {
+                  try {
+                      String v = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+                      return v == null ? "" : v.split("-", 2)[0]; // Gboard versionName carries a "-release-..." suffix, the tag only the numeric part
+                  } catch (Throwable t) {
+                      return "";
+                  }
+              }
+
+              private static String installedPatchesVersion() {
+                  // Replaced at build time with this build's Gboard patches version (no leading v).
+                  return "@GB_PATCH_VERSION@";
+              }
+
+              /** Calls a no-argument static method of Morphe's extension by name, or returns null. */
+              private static Object callStatic(String className, String method) {
+                  try {
+                      return Class.forName(className).getMethod(method).invoke(null);
+                  } catch (Throwable t) {
+                      return null;
+                  }
+              }
+
+              private static String read(InputStream in) throws Exception {
+                  try {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      return out.toString("UTF-8");
+                  } finally {
+                      in.close();
+                  }
+              }
+
+              private static String stripV(String s) {
+                  return s.startsWith("v") ? s.substring(1) : s;
+              }
+
+              /** Compares dotted numbers such as "21.47.483". */
+              static int compareNumbers(String a, String b) {
+                  String[] x = a.split("[^0-9]+");
+                  String[] y = b.split("[^0-9]+");
+                  for (int i = 0; i < Math.max(x.length, y.length); i++) {
+                      long p = i < x.length && !x[i].isEmpty() ? Long.parseLong(x[i]) : 0;
+                      long q = i < y.length && !y[i].isEmpty() ? Long.parseLong(y[i]) : 0;
+                      if (p != q) return p < q ? -1 : 1;
+                  }
+                  return 0;
+              }
+
+              /** Compares patch versions: "2.5.0" is newer than "2.5.0-dev.9", which is newer than "2.5.0-dev.5". */
+              static int comparePatches(String a, String b) {
+                  a = stripV(a);
+                  b = stripV(b);
+                  String[] x = a.split("-dev\\.", 2);
+                  String[] y = b.split("-dev\\.", 2);
+                  int base = compareNumbers(x[0], y[0]);
+                  if (base != 0) return base;
+                  if (x.length == 1 && y.length == 1) return 0;
+                  if (x.length == 1) return 1;
+                  if (y.length == 1) return -1;
+                  return compareNumbers(x[1], y[1]);
+              }
+          }
+          JAVA
+          sed -i "s#@RELEASE_REPO@#$RELEASE_REPO#;s#@GB_PATCH_VERSION@#${PATCH_TAG#v}#" "$SRC/YudharnUpdateCheck.java"
+          javac --release 8 -nowarn -cp "$PLATFORM/android.jar" -d "$RUNNER_TEMP/gbuc/classes" "$SRC/YudharnUpdateCheck.java"
+          "$TOOLS/d8" --release --min-api 26 --lib "$PLATFORM/android.jar" --output "$RUNNER_TEMP/gbuc" $(find "$RUNNER_TEMP/gbuc/classes" -name '*.class')
+          baksmali d --api 26 "$RUNNER_TEMP/gbuc/classes.dex" -o "$RUNNER_TEMP/gbuc/smali"
+
       - name: Download the stock Gboard APK
         if: steps.check.outputs.skip != 'true'
         env:
@@ -2580,6 +3118,370 @@ jobs:
               shutil.rmtree(work, ignore_errors=True)
           PY
           python3 -I "$RUNNER_TEMP/bins/gboard_gap_patch.py" "$PATCHED"
+          cat > "$RUNNER_TEMP/bins/gboard_updatecheck_patch.py" <<'PY'
+          import os
+          import re
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+
+          # Usage: gboard_updatecheck_patch.py <apk> <checker-smali-dir>
+          # Adds a "Check for updates" entry above the Patches entry in Gboard's settings:
+          # - clones the Patches HeaderPreference in res/xml/settings*.xml (obfuscated names)
+          #   right before the original, with key yudharn_check_for_updates, title
+          #   "Check for updates" and intent data yudharn_check_updates (added if missing)
+          # - hooks GboardPatchesSettingsActivity.onCreate (after super) to call
+          #   YudharnUpdateCheck.handleSettingsIntent, whose classes come from <checker-smali-dir>
+          # Fail-safe: warns and leaves the APK unchanged when the layout has moved.
+
+          APK = sys.argv[1]
+          CHECKER_DIR = sys.argv[2]
+          ENTRY_KEY = "gboard_patches_entry"
+          NEW_KEY = "yudharn_check_for_updates"
+          NEW_TITLE = "Check for updates"
+          NEW_DATA = "yudharn_check_updates"
+          ACTIVITY_REL = "dev/jason/gboardpatches/extension/settings/GboardPatchesSettingsActivity.smali"
+          CHECKER_CLASS = "Ldev/jason/gboardpatches/extension/updatecheck/YudharnUpdateCheck;"
+          ANDROID_NS = "http://schemas.android.com/apk/res/android"
+          RES_XML_TYPE = 0x0003
+          RES_STRING_POOL_TYPE = 0x0001
+          RES_XML_START_ELEMENT = 0x0102
+          RES_XML_END_ELEMENT = 0x0103
+          UTF8_FLAG = 0x100
+          SORTED_FLAG = 0x1
+          TYPE_STRING = 0x03
+
+
+          def warn(msg):
+              print(f"::warning::{msg}")
+
+
+          def run(cmd):
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              if r.returncode != 0:
+                  print((r.stdout or "")[-3000:])
+                  print((r.stderr or "")[-3000:], file=sys.stderr)
+              return r.returncode
+
+
+          def tool(name, jar, *args):
+              path = os.path.join("/usr/share/java", jar)
+              if os.path.exists(path):
+                  return ["java", "-Xmx3g", "-jar", path, *args]
+              return [name, *args]
+
+
+          def _len8(data, pos):
+              n = data[pos]
+              if n & 0x80:
+                  return ((n & 0x7F) << 8) | data[pos + 1], pos + 2
+              return n, pos + 1
+
+
+          def _len16(data, pos):
+              n = struct.unpack_from("<H", data, pos)[0]
+              if n & 0x8000:
+                  return ((n & 0x7FFF) << 16) | struct.unpack_from("<H", data, pos + 2)[0], pos + 4
+              return n, pos + 2
+
+
+          class StringPool:
+              def __init__(self, chunk):
+                  (_, header_size, _, count, style_count, flags,
+                   strings_start, styles_start) = struct.unpack_from("<HHIIIIII", chunk, 0)
+                  self.utf8 = bool(flags & UTF8_FLAG)
+                  self.flags = flags & ~SORTED_FLAG
+                  offsets = struct.unpack_from("<%dI" % count, chunk, header_size)
+                  self.style_offsets = struct.unpack_from("<%dI" % style_count, chunk, header_size + 4 * count)
+                  self.styles = chunk[styles_start:] if style_count else b""
+                  self.strings = []
+                  for off in offsets:
+                      pos = strings_start + off
+                      if self.utf8:
+                          _, pos = _len8(chunk, pos)
+                          n, pos = _len8(chunk, pos)
+                          self.strings.append(chunk[pos:pos + n].decode("utf-8", "replace"))
+                      else:
+                          n, pos = _len16(chunk, pos)
+                          self.strings.append(chunk[pos:pos + 2 * n].decode("utf-16-le", "replace"))
+
+              def index(self, s):
+                  try:
+                      return self.strings.index(s)
+                  except ValueError:
+                      self.strings.append(s)
+                      return len(self.strings) - 1
+
+              def find(self, s):
+                  try:
+                      return self.strings.index(s)
+                  except ValueError:
+                      return None
+
+              def build(self):
+                  data = bytearray()
+                  offsets = []
+                  for s in self.strings:
+                      offsets.append(len(data))
+                      if self.utf8:
+                          raw = s.encode("utf-8")
+                          for n in (len(s.encode("utf-16-le")) // 2, len(raw)):
+                              if n > 0x7F:
+                                  data += bytes([0x80 | (n >> 8), n & 0xFF])
+                              else:
+                                  data += bytes([n])
+                          data += raw + b"\0"
+                      else:
+                          raw = s.encode("utf-16-le")
+                          n = len(raw) // 2
+                          if n > 0x7FFF:
+                              data += struct.pack("<HH", 0x8000 | (n >> 16), n & 0xFFFF)
+                          else:
+                              data += struct.pack("<H", n)
+                          data += raw + b"\0\0"
+                  while len(data) % 4:
+                      data += b"\0"
+                  header_size = 28
+                  strings_start = header_size + 4 * (len(offsets) + len(self.style_offsets))
+                  styles_start = strings_start + len(data) if self.style_offsets else 0
+                  body = struct.pack("<%dI" % len(offsets), *offsets)
+                  body += struct.pack("<%dI" % len(self.style_offsets), *self.style_offsets)
+                  body += bytes(data) + self.styles
+                  size = header_size + len(body)
+                  return struct.pack("<HHIIIIII", RES_STRING_POOL_TYPE, header_size, size, len(offsets),
+                                     len(self.style_offsets), self.flags, strings_start, styles_start) + body
+
+
+          def chunks(data, pos, end):
+              while pos < end:
+                  ctype, _, size = struct.unpack_from("<HHI", data, pos)
+                  yield ctype, bytearray(data[pos:pos + size])
+                  pos += size
+
+
+          def attributes(chunk):
+              header_size = struct.unpack_from("<H", chunk, 2)[0]
+              ext = header_size
+              attr_start, attr_size, count = struct.unpack_from("<HHH", chunk, ext + 8)
+              for i in range(count):
+                  off = ext + attr_start + i * attr_size
+                  ns, name, raw = struct.unpack_from("<III", chunk, off)
+                  dtype = chunk[off + 15]
+                  value = struct.unpack_from("<I", chunk, off + 16)[0]
+                  yield off, ns, name, raw, dtype, value
+
+
+          def set_attr(chunk, off, raw, dtype, value):
+              struct.pack_into("<I", chunk, off + 8, raw)
+              struct.pack_into("<HBB", chunk, off + 12, 8, 0, dtype)
+              struct.pack_into("<I", chunk, off + 16, value)
+
+
+          def element_name(chunk, pool):
+              header_size = struct.unpack_from("<H", chunk, 2)[0]
+              return pool.strings[struct.unpack_from("<I", chunk, header_size + 4)[0]]
+
+
+          def add_data_attr(chunk, android, name_i, raw_i):
+              # Append a typed string attribute at the end of the attribute array.
+              header_size = struct.unpack_from("<H", chunk, 2)[0]
+              ext = header_size
+              attr_start, attr_size, count = struct.unpack_from("<HHH", chunk, ext + 8)
+              if len(chunk) != ext + attr_start + count * attr_size:
+                  return False
+              chunk += struct.pack("<IIIHBBI", android, name_i, raw_i, 8, 0, TYPE_STRING, raw_i)
+              struct.pack_into("<H", chunk, ext + 12, count + 1)
+              struct.pack_into("<I", chunk, 4, len(chunk))
+              return True
+
+
+          def add_entry_before(xml):
+              """Clone the Patches entry right before itself with a new key/title/intent data."""
+              ftype, fheader, fsize = struct.unpack_from("<HHI", xml, 0)
+              if ftype != RES_XML_TYPE:
+                  return None
+              parts = list(chunks(xml, fheader, fsize))
+              pool_i = next(i for i, (t, _) in enumerate(parts) if t == RES_STRING_POOL_TYPE)
+              pool = StringPool(parts[pool_i][1])
+              entry_i = pool.find(ENTRY_KEY)
+              if entry_i is None or pool.find(NEW_KEY) is not None:
+                  return None
+              android = pool.find(ANDROID_NS)
+              names = {n: pool.find(n) for n in ("key", "title", "data")}
+
+              start = None
+              for i, (t, c) in enumerate(parts):
+                  if t == RES_XML_START_ELEMENT and any(
+                          ns == android and name == names["key"] and raw == entry_i
+                          for _, ns, name, raw, _, _ in attributes(c)):
+                      start = i
+                      break
+              if start is None:
+                  return None
+              depth, end = 0, None
+              for i in range(start, len(parts)):
+                  t = parts[i][0]
+                  if t == RES_XML_START_ELEMENT:
+                      depth += 1
+                  elif t == RES_XML_END_ELEMENT:
+                      depth -= 1
+                      if depth == 0:
+                          end = i
+                          break
+              if end is None:
+                  return None
+
+              key_i = pool.index(NEW_KEY)
+              title_i = pool.index(NEW_TITLE)
+              data_i = pool.index(NEW_DATA)
+              data_name_i = pool.index("data")
+              clone = [(t, bytearray(c)) for t, c in parts[start:end + 1]]
+              changed = set()
+              for t, c in clone:
+                  if t != RES_XML_START_ELEMENT:
+                      continue
+                  tag = element_name(c, pool)
+                  for off, ns, name, raw, dtype, value in attributes(c):
+                      if ns != android:
+                          continue
+                      if tag != "intent" and name == names["key"]:
+                          set_attr(c, off, key_i, TYPE_STRING, key_i)
+                          changed.add("key")
+                      elif tag != "intent" and name == names["title"]:
+                          set_attr(c, off, title_i, TYPE_STRING, title_i)
+                          changed.add("title")
+                      elif tag == "intent" and name == names["data"]:
+                          set_attr(c, off, data_i, TYPE_STRING, data_i)
+                          changed.add("data")
+                  if tag == "intent" and "data" not in changed:
+                      if not add_data_attr(c, android, data_name_i, data_i):
+                          return None
+                      changed.add("data")
+              if not {"key", "title", "data"} <= changed:
+                  return None
+
+              parts[pool_i] = (RES_STRING_POOL_TYPE, bytearray(pool.build()))
+              parts[start:start] = clone
+              body = b"".join(bytes(c) for _, c in parts)
+              return struct.pack("<HHI", RES_XML_TYPE, fheader, fheader + len(body)) + body
+
+
+          HOOK_CALL = ("invoke-static {p0}, " + CHECKER_CLASS +
+                       "->handleSettingsIntent(Landroid/app/Activity;)Z")
+
+
+          def patch_dex(dex_bytes, work):
+              """Returns new dex bytes with checker classes added and the hook call inserted."""
+              dex = os.path.join(work, "in.dex")
+              tree = os.path.join(work, "tree")
+              out_dex = os.path.join(work, "out.dex")
+              with open(dex, "wb") as f:
+                  f.write(dex_bytes)
+              if run(tool("baksmali", "baksmali.jar", "d", "--api", "26", dex, "-o", tree)):
+                  return None
+              activity_path = os.path.join(tree, *ACTIVITY_REL.split("/"))
+              if not os.path.isfile(activity_path):
+                  return None
+              with open(activity_path, encoding="utf-8", errors="replace") as f:
+                  text = f.read()
+              if "YudharnUpdateCheck" in text:
+                  return None  # hook already there
+              # Copy the checker classes into the tree.
+              copied = 0
+              for root, _, files in os.walk(CHECKER_DIR):
+                  for fn in files:
+                      if not fn.endswith(".smali"):
+                          continue
+                      src = os.path.join(root, fn)
+                      dst = os.path.join(tree, os.path.relpath(src, CHECKER_DIR))
+                      os.makedirs(os.path.dirname(dst), exist_ok=True)
+                      shutil.copyfile(src, dst)
+                      copied += 1
+              if not copied:
+                  return None
+              # Insert the hook right after super.onCreate(...) in onCreate.
+              method_m = re.search(r"(?m)^\.method [^\n]*\bonCreate\(Landroid/os/Bundle;\)V[ \t]*$", text)
+              if not method_m:
+                  return None
+              super_m = re.search(
+                  r"(?m)^([ \t]*)invoke-super \{p0, p1\}, Landroid/app/Activity;->onCreate\(Landroid/os/Bundle;\)V[ \t]*$",
+                  text[method_m.end():])
+              if not super_m:
+                  return None
+              at = method_m.end() + super_m.end()
+              indent = super_m.group(1)
+              hook = ("\n" + indent + HOOK_CALL + "\n"
+                      + indent + "move-result v0\n"
+                      + indent + "if-eqz v0, :yudharn_uc_done\n"
+                      + indent + "return-void\n"
+                      + indent + ":yudharn_uc_done\n")
+              text = text[:at] + hook + text[at:]
+              with open(activity_path, "w", encoding="utf-8") as f:
+                  f.write(text)
+              if run(tool("smali", "smali.jar", "a", "--api", "26", tree, "-o", out_dex)):
+                  return None
+              with open(out_dex, "rb") as f:
+                  return f.read()
+
+
+          def main():
+              work = tempfile.mkdtemp(prefix="gboard-updatecheck-")
+              try:
+                  with zipfile.ZipFile(APK) as z:
+                      infos = z.infolist()
+                      dexes = [(i.filename, i.file_size) for i in infos
+                               if re.fullmatch(r"classes\d*\.dex", i.filename)]
+                      patched_dex = None
+                      patched_name = None
+                      for name, _ in sorted(dexes, key=lambda x: x[1]):
+                          data = z.read(name)
+                          if b"GboardPatchesSettingsActivity" not in data:
+                              continue
+                          new_dex = patch_dex(data, work)
+                          if new_dex is not None:
+                              patched_dex, patched_name = new_dex, name
+                              break
+                          shutil.rmtree(os.path.join(work, "tree"), ignore_errors=True)
+                      if patched_dex is None:
+                          warn("Gboard update check: settings activity/hook not found (layout changed); skipping")
+                          return
+                      changed_xmls = {}
+                      for info in infos:
+                          if info.filename.startswith("res/") and info.filename.endswith(".xml"):
+                              data = z.read(info.filename)
+                              if ENTRY_KEY.encode() in data or ENTRY_KEY.encode("utf-16-le") in data:
+                                  try:
+                                      new = add_entry_before(data)
+                                  except Exception:
+                                      new = None
+                                  if new is not None:
+                                      changed_xmls[info.filename] = new
+                      if not changed_xmls:
+                          warn("Gboard update check: Patches entry not found in settings XML; skipping")
+                          return
+                      tmp = APK + ".uc.tmp"
+                      with zipfile.ZipFile(tmp, "w") as dst:
+                          for info in infos:
+                              if info.filename == patched_name:
+                                  data = patched_dex
+                              elif info.filename in changed_xmls:
+                                  data = changed_xmls[info.filename]
+                              else:
+                                  data = z.read(info.filename)
+                              dst.writestr(info, data, compress_type=info.compress_type)
+                  os.replace(tmp, APK)
+                  print(f"Gboard update check added (dex {patched_name}, xml {sorted(changed_xmls)})")
+              finally:
+                  shutil.rmtree(work, ignore_errors=True)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 -I "$RUNNER_TEMP/bins/gboard_updatecheck_patch.py" "$PATCHED" "$RUNNER_TEMP/gbuc/smali"
 
           # --unsigned also skips zip alignment, so align before restoring the signing block
           TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
@@ -2602,6 +3504,7 @@ jobs:
             -O "package_name=$NONROOT_PKG" -e "Package Rename" "${DISABLE_ARGS[@]}" \
             -r "$RUNNER_TEMP/result-nonroot.json" --unsigned -o "$PATCHED_NR" "$STOCK"
           python3 -I "$RUNNER_TEMP/bins/gboard_gap_patch.py" "$PATCHED_NR"
+          python3 -I "$RUNNER_TEMP/bins/gboard_updatecheck_patch.py" "$PATCHED_NR" "$RUNNER_TEMP/gbuc/smali"
           "$TOOLS/zipalign" -f -P 16 4 "$PATCHED_NR" "$PATCHED_NR.aligned" 2>/dev/null \
             || "$TOOLS/zipalign" -f -p 4 "$PATCHED_NR" "$PATCHED_NR.aligned"
 
@@ -2643,6 +3546,7 @@ jobs:
             echo "Settings entry: **$PAGE_TITLE**"
             echo "Both builds remove the empty navigation-bar band under the keyboard: the bottom key row extends to the screen edge."
             echo "Play Store updates are disabled in both builds (version code set to maximum), so the Play Store never auto-updates or downgrades them; update from this repo instead."
+            echo "Gboard settings has a \"Check for updates\" entry above the Patches entry; it checks this repo's latest release and offers the ROOT or NONROOT APK matching the installed package."
             echo "A separate Gboard-only release with both APKs is published alongside this release."
           } > "$RUNNER_TEMP/out/gboard.md"
           echo "built" > "$RUNNER_TEMP/out/gboard.status"
