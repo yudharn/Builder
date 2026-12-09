@@ -2349,6 +2349,10 @@ jobs:
               private static final String PREF_LAST_CHECK = "last_check";
               /** Intent data of the "Check for updates" entry in the app settings (add_settings_entry.py). */
               private static final String CHECK_INTENT = "yudharn_check_updates";
+              /** Action of the "Check for updates" entry. Gboard's preference inflater drops
+               *  unknown intent attributes (TypedArray matches by resource map), so the entry
+               *  is distinguished by its action instead of its data. */
+              private static final String CHECK_ACTION = "yudharn.CHECK_UPDATES";
               /** At most one automatic GitHub request per this interval, however often the app is opened. */
               private static final long CHECK_INTERVAL_MS = 30 * 60 * 1000L;
 
@@ -2462,7 +2466,8 @@ jobs:
               public static boolean handleSettingsIntent(final Activity activity) {
                   try {
                       Intent intent = activity.getIntent();
-                      if (intent == null || !CHECK_INTENT.equals(intent.getDataString())) return false;
+                      if (intent == null || !(CHECK_ACTION.equals(intent.getAction())
+                              || CHECK_INTENT.equals(intent.getDataString()))) return false;
                   } catch (Throwable t) {
                       return false;
                   }
@@ -3143,6 +3148,7 @@ jobs:
           NEW_KEY = "yudharn_check_for_updates"
           NEW_TITLE = "Check for updates"
           NEW_DATA = "yudharn_check_updates"
+          NEW_ACTION = "yudharn.CHECK_UPDATES"
           ACTIVITY_REL = "dev/jason/gboardpatches/extension/settings/GboardPatchesSettingsActivity.smali"
           CHECKER_CLASS = "Ldev/jason/gboardpatches/extension/updatecheck/YudharnUpdateCheck;"
           ANDROID_NS = "http://schemas.android.com/apk/res/android"
@@ -3310,7 +3316,7 @@ jobs:
               if entry_i is None or pool.find(NEW_KEY) is not None:
                   return None
               android = pool.find(ANDROID_NS)
-              names = {n: pool.find(n) for n in ("key", "title", "data")}
+              names = {n: pool.find(n) for n in ("key", "title", "data", "action")}
 
               start = None
               for i, (t, c) in enumerate(parts):
@@ -3338,6 +3344,7 @@ jobs:
               title_i = pool.index(NEW_TITLE)
               data_i = pool.index(NEW_DATA)
               data_name_i = pool.index("data")
+              action_i = pool.index(NEW_ACTION)
               clone = [(t, bytearray(c)) for t, c in parts[start:end + 1]]
               changed = set()
               for t, c in clone:
@@ -3356,11 +3363,14 @@ jobs:
                       elif tag == "intent" and name == names["data"]:
                           set_attr(c, off, data_i, TYPE_STRING, data_i)
                           changed.add("data")
+                      elif tag == "intent" and name == names["action"]:
+                          set_attr(c, off, action_i, TYPE_STRING, action_i)
+                          changed.add("action")
                   if tag == "intent" and "data" not in changed:
                       if not add_data_attr(c, android, data_name_i, data_i):
                           return None
                       changed.add("data")
-              if not {"key", "title", "data"} <= changed:
+              if not {"key", "title", "action"} <= changed:
                   return None
 
               parts[pool_i] = (RES_STRING_POOL_TYPE, bytearray(pool.build()))
