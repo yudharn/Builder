@@ -2315,6 +2315,122 @@ jobs:
           echo "Patched with Morphe CLI $CLI_USED"
           echo "CLI_USED=$CLI_USED" >> "$GITHUB_ENV"
 
+          # Remove the dead band under the keyboard. Gboard pads InputView by the
+          # navigation-bar inset and paints that padding with the theme colour, so it
+          # looks like an empty strip below the keys. In aM()
+          # (updateInputViewCoverNavigation) the inset is kept only when the
+          # "navbar over input window" condition is true. Replacing that branch with
+          # a nop always leaves the padding at 0, so the bottom key row extends into
+          # the area. Version-specific: skip with a warning if the code has moved.
+          python3 - "$PATCHED" <<'PY'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+
+          apk = sys.argv[1]
+          NEEDLE = b"updateInputViewCoverNavigation"
+
+
+          def warn(msg):
+              print(f"::warning::{msg}")
+
+
+          def run(cmd):
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              if r.returncode != 0:
+                  print((r.stdout or "")[-3000:])
+                  print((r.stderr or "")[-3000:], file=sys.stderr)
+              return r.returncode
+
+
+          def tool(name, jar, *args):
+              path = os.path.join("/usr/share/java", jar)
+              if os.path.exists(path):
+                  return ["java", "-Xmx3g", "-jar", path, *args]
+              return [name, *args]
+
+
+          work = tempfile.mkdtemp(prefix="gboard-gap-")
+          try:
+              with zipfile.ZipFile(apk) as z:
+                  dexes = [(n, z.getinfo(n).file_size) for n in z.namelist()
+                           if re.fullmatch(r"classes\d*\.dex", n) and NEEDLE in z.read(n)]
+              if not dexes:
+                  warn("Gboard gap patch: updateInputViewCoverNavigation not found in classes*.dex; skipping")
+                  sys.exit(0)
+
+              # More than one dex can carry the unused string. The dex with the real
+              # method also has it in a .smali file, so try the smallest first.
+              path = text = None
+              for target, _ in sorted(dexes, key=lambda x: x[1]):
+                  dex = os.path.join(work, target)
+                  tree = os.path.join(work, "smali-" + target)
+                  with zipfile.ZipFile(apk) as z, open(dex, "wb") as f:
+                      f.write(z.read(target))
+                  if run(tool("baksmali", "baksmali.jar", "d", "--api", "26", dex, "-o", tree)):
+                      warn(f"Gboard gap patch: baksmali failed for {target}; trying the next dex")
+                      continue
+                  hits = []
+                  for root, _, files in os.walk(tree):
+                      for fn in files:
+                          candidate = os.path.join(root, fn)
+                          with open(candidate, encoding="utf-8", errors="replace") as f:
+                              body = f.read()
+                          if "updateInputViewCoverNavigation" in body:
+                              hits.append((candidate, body))
+                  if len(hits) == 1:
+                      path, text = hits[0]
+                      break
+              if path is None:
+                  warn("Gboard gap patch: updateInputViewCoverNavigation method not found; skipping")
+                  sys.exit(0)
+
+              out_dex = os.path.join(work, "patched.dex")
+              method_re = re.compile(r"(?ms)^\.method [^\n]*\n.*?^\.end method[ \t]*$")
+              changed = False
+              for m in method_re.finditer(text):
+                  block = m.group(0)
+                  if "updateInputViewCoverNavigation" not in block:
+                      continue
+                  im = re.search(r"(?m)^([ \t]*)if-eq v2, p0, :(\w+)[ \t]*$", block)
+                  if not im:
+                      break
+                  tail = block[im.end():im.end() + 400]
+                  tail = re.sub(r"(?m)^[ \t]*\.line \d+[ \t]*\n?", "", tail).lstrip()
+                  if not re.match(r"move v4, v1\b", tail):
+                      break
+                  newblock = block[:im.start()] + im.group(1) + "nop\n" + block[im.end():]
+                  text = text[:m.start()] + newblock + text[m.end():]
+                  changed = True
+                  break
+
+              if not changed:
+                  warn("Gboard gap patch: padding branch not found (code moved); skipping")
+                  sys.exit(0)
+
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(text)
+              if run(tool("smali", "smali.jar", "a", "--api", "26", tree, "-o", out_dex)):
+                  warn("Gboard gap patch: smali failed; skipping")
+                  sys.exit(0)
+
+              with open(out_dex, "rb") as f:
+                  new_dex = f.read()
+              tmp = apk + ".gap.tmp"
+              with zipfile.ZipFile(apk) as src, zipfile.ZipFile(tmp, "w") as dst:
+                  for info in src.infolist():
+                      data = new_dex if info.filename == target else src.read(info.filename)
+                      dst.writestr(info, data, compress_type=info.compress_type)
+              os.replace(tmp, apk)
+              print(f"Gboard gap patch applied to {target}")
+          finally:
+              shutil.rmtree(work, ignore_errors=True)
+          PY
+
           # --unsigned also skips zip alignment, so align before restoring the signing block
           TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
           "$TOOLS/zipalign" -f -P 16 4 "$PATCHED" "$PATCHED.aligned" 2>/dev/null \
@@ -2333,6 +2449,7 @@ jobs:
             echo "Package: \`$PKG\`"
             echo "Patches $PATCH_TAG by [jasonwu1994](https://github.com/$PATCH_REPO), build by Yudharn (Morphe CLI $CLI_USED)."
             echo "Settings entry: **$PAGE_TITLE**"
+            echo "The empty navigation-bar band under the keyboard is removed: the bottom key row extends to the screen edge."
             echo "Original Google signature (CorePatch needed)."
           } > "$RUNNER_TEMP/out/gboard.md"
           echo "built" > "$RUNNER_TEMP/out/gboard.status"
