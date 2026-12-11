@@ -1977,6 +1977,24 @@ jobs:
           python3 -I bins/check_align.py "$OUT" || { echo "::error::Patched APK is not aligned, Android would refuse to install it"; exit 1; }
           python3 -I bins/has_arch.py "$OUT" "$REQ_ARCH" \
             || { echo "::error::Patched APK is missing native libs for $REQ_ARCH"; exit 1; }
+
+          # Guard the ROOT build against a renamed/removed patch in a future
+          # bundle: "GmsCore support" must stay off (original package name) and
+          # "Disable Play Store updates" must have raised the version code.
+          AAPT2=$(find "${ANDROID_HOME:-/nonexistent}/build-tools" -name aapt2 -type f 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -n "$AAPT2" ]; then
+            BADGING=$("$AAPT2" dump badging "$OUT")
+            GOT_PKG=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$BADGING" | head -n1)
+            GOT_VC=$(sed -n "s/^package: name='[^']*' versionCode='\([0-9]*\)'.*/\1/p" <<< "$BADGING" | head -n1)
+            [ "$GOT_PKG" = "$PKG" ] || { echo "::error::ROOT $APP has the wrong package: $GOT_PKG (expected $PKG); has \"GmsCore support\" been renamed?"; exit 1; }
+            echo "ROOT package OK: $GOT_PKG"
+            if [ -n "$GOT_VC" ] && [ "$GOT_VC" != "2147483647" ]; then
+              echo "::warning::ROOT $APP version code is $GOT_VC, not 2147483647: Play Store updates may not be disabled (has \"Disable Play Store updates\" been renamed?)"
+            fi
+          else
+            echo "::warning::aapt2 not found, skipping the ROOT package/versionCode guard"
+          fi
+
           sha256sum "$OUT"
           echo "out=$OUT" >> "$GITHUB_OUTPUT"
 
