@@ -3745,7 +3745,7 @@ jobs:
           # patches (a carried-over APK keeps the patch version it was built with).
           PREV_BODY=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.body' 2>/dev/null || true)
           [ -n "$PREV_BODY" ] || echo "::warning::Could not read the previous release notes; carried-over apps get a short note instead"
-          section() { printf '%s\n' "$PREV_BODY" | awk -v re="$1" 'BEGIN{s=0} $0 ~ re {s=1; print; next} s && /^### /{s=0} s{print}'; }
+          section() { printf '%s\n' "$PREV_BODY" | awk -v re="$1" 'BEGIN{s=0} $0 ~ re {s=1; print; next} s && /^### /{s=0} s{print}' | sed 's/ · patches v/ · patches /'; }
           carry_notes() { # <id> <display name> <heading regex>
             if [ -f "$1.md" ]; then return 0; fi
             section "$3" > "$1.md" || true
