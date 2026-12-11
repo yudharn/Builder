@@ -68,6 +68,10 @@ on:
         description: "Rebuild even if a release with the same versions exists"
         type: boolean
         default: false
+      allow_patch_failures:
+        description: "Publish the build even when some patches failed to apply (default: a single failed patch fails the build)"
+        type: boolean
+        default: false
   schedule:
     # Twice a day, 19:17 and 07:47 UTC. GitHub sometimes drops a scheduled
     # run, so the second one is a backup. Nothing is rebuilt if the latest
@@ -2095,6 +2099,37 @@ jobs:
           fi
           sha256sum "$OUT_NR"
 
+      - name: Fail on failed patches
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          ALLOW="${{ inputs.allow_patch_failures }}"
+          ANY=0
+          for f in out/result.json out/result-nonroot.json; do
+            [ -f "$f" ] || continue
+            NAMES=$(jq -r '.failedPatches[]? | (.name // .patchName // tostring)' "$f" 2>/dev/null || true)
+            [ -n "$NAMES" ] || continue
+            LABEL=ROOT; case "$f" in *nonroot*) LABEL=NONROOT ;; esac
+            COUNT=$(grep -c . <<< "$NAMES")
+            LIST=$(tr '\n' ',' <<< "$NAMES" | sed 's/,$//;s/,/, /g' | cut -c1-300)
+            if [ "$ALLOW" = "true" ]; then
+              echo "::warning::$APP $LABEL: $COUNT patch(es) failed to apply: $LIST"
+            else
+              echo "::error::$APP $LABEL: $COUNT patch(es) failed to apply: $LIST"
+            fi
+            ANY=1
+          done
+          if [ "$ANY" = 0 ]; then
+            echo "All patches applied cleanly"
+            exit 0
+          fi
+          if [ "$ALLOW" = "true" ]; then
+            echo "::warning::Patch failures ignored because allow_patch_failures was set; they are listed in the release notes."
+            exit 0
+          fi
+          echo "::error::A patch failed to apply, so this build is not published. Re-run with allow_patch_failures=true to publish it anyway (the failures are then listed in the release notes)."
+          exit 1
+
       - name: Write release notes for ${{ matrix.app }}
         if: steps.check.outputs.skip != 'true'
         run: |
@@ -3696,6 +3731,37 @@ jobs:
           [ "$GOT_PKG" = "$NONROOT_PKG" ] || { echo "::error::Wrong non-root package: $GOT_PKG (expected $NONROOT_PKG)"; exit 1; }
           echo "Non-root Gboard package OK: $GOT_PKG"
           sha256sum "$FINAL_NR"
+
+      - name: Fail on failed patches (Gboard)
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          ALLOW="${{ inputs.allow_patch_failures }}"
+          ANY=0
+          for f in "$RUNNER_TEMP/result.json" "$RUNNER_TEMP/result-nonroot.json"; do
+            [ -f "$f" ] || continue
+            NAMES=$(jq -r '.failedPatches[]? | (.name // .patchName // tostring)' "$f" 2>/dev/null || true)
+            [ -n "$NAMES" ] || continue
+            LABEL=ROOT; case "$f" in *nonroot*) LABEL=NONROOT ;; esac
+            COUNT=$(grep -c . <<< "$NAMES")
+            LIST=$(tr '\n' ',' <<< "$NAMES" | sed 's/,$//;s/,/, /g' | cut -c1-300)
+            if [ "$ALLOW" = "true" ]; then
+              echo "::warning::Gboard $LABEL: $COUNT patch(es) failed to apply: $LIST"
+            else
+              echo "::error::Gboard $LABEL: $COUNT patch(es) failed to apply: $LIST"
+            fi
+            ANY=1
+          done
+          if [ "$ANY" = 0 ]; then
+            echo "All patches applied cleanly"
+            exit 0
+          fi
+          if [ "$ALLOW" = "true" ]; then
+            echo "::warning::Patch failures ignored because allow_patch_failures was set; they are listed in the release notes."
+            exit 0
+          fi
+          echo "::error::A patch failed to apply, so this build is not published. Re-run with allow_patch_failures=true to publish it anyway (the failures are then listed in the release notes)."
+          exit 1
 
       - name: Write release notes for Gboard
         if: steps.check.outputs.skip != 'true'
