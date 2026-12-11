@@ -1786,7 +1786,7 @@ jobs:
             BASE=$(printf '%s\n' "$FULL" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
             if [ -n "$BASE" ] && [ "$FULL" != "$BASE" ] && [ "$BASE" = "$(cat candidates.txt)" ]; then
               AUTO_FORCE=true
-              echo "::warning::Morphe patches target $FULL; only the plain $BASE stock APK is available, so the patch-bundle version check is skipped (--force)."
+              echo "Morphe patches target $FULL; the plain $BASE APK of the same version will be built with --force."
             fi
           fi
           [ -s candidates.txt ] || { echo "::error::No supported $APP versions found"; exit 1; }
@@ -1813,6 +1813,9 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
+            if [ "${AUTO_FORCE:-false}" = "true" ]; then
+              echo "::warning::Morphe patches target a build variant of $TARGET; building with --force (every patch is still applied normally)."
+            fi
           fi
 
       - name: Download stock ${{ matrix.app }} APK
