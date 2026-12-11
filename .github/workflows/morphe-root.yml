@@ -214,6 +214,33 @@ jobs:
           chmod +x bins/apkeep
           java -jar bins/morphe.jar --version || true
 
+      - name: Check the patches bundle against the CLI
+        run: |
+          set -euo pipefail
+          export MORPHE_DATA_DIR="$RUNNER_TEMP/morphe-data"
+          PATCH_TAG_USED="$PATCH_TAG"
+          # A patches release can reach GitHub hours before a CLI that can load it
+          # (new patcher APIs), which used to fail the whole run. Older bundles
+          # still build fine, so walk back instead of failing.
+          if ! java -jar bins/morphe.jar list-versions --patches bins/patches.mpp -f "$PKG" >/dev/null 2>&1; then
+            echo "::warning::Morphe CLI $CLI_TAG cannot load Morphe patches $PATCH_TAG; trying older bundles"
+            n=0
+            for t in $(gh api "repos/MorpheApp/morphe-patches/releases?per_page=10" --jq '[.[]|select(.draft|not)][].tag_name'); do
+              if [ "$t" = "$PATCH_TAG" ]; then continue; fi
+              n=$((n+1)); [ "$n" -le 3 ] || break
+              if gh release download "$t" -R MorpheApp/morphe-patches -p '*.mpp' -O bins/patches.mpp --clobber 2>/dev/null \
+                 && java -jar bins/morphe.jar list-versions --patches bins/patches.mpp -f "$PKG" >/dev/null 2>&1; then
+                PATCH_TAG_USED="$t"
+                echo "Using Morphe patches $t instead of $PATCH_TAG"
+                break
+              fi
+            done
+            if [ "$PATCH_TAG_USED" = "$PATCH_TAG" ]; then
+              echo "::warning::No older Morphe patches bundle loaded with Morphe CLI $CLI_TAG; continuing with $PATCH_TAG"
+            fi
+          fi
+          echo "PATCH_TAG_USED=$PATCH_TAG_USED" >> "$GITHUB_ENV"
+
       - name: Write helper scripts
         run: |
           cat > bins/keep_original_signature.py <<'PY'
@@ -1725,17 +1752,46 @@ jobs:
       - name: Find supported ${{ matrix.app }} versions
         run: |
           set -euo pipefail
+          AUTO_FORCE=false
+          : > versions.txt
+          X=""; if [ "$INCLUDE_EXPERIMENTAL" = "true" ]; then X="-x"; fi
           if [ -n "$APP_VERSION" ]; then
+            # Pinned version: still ask the bundle (best effort) so a variant
+            # name such as 21.49.127-SECONDARY is handled the same way.
+            java -jar bins/morphe.jar list-versions --patches bins/patches.mpp -f "$PKG" $X > versions.txt 2>&1 || true
             echo "$APP_VERSION" > candidates.txt
           else
-            X=""; if [ "$INCLUDE_EXPERIMENTAL" = "true" ]; then X="-x"; fi
             java -jar bins/morphe.jar list-versions --patches bins/patches.mpp -f "$PKG" $X 2>&1 | tee versions.txt
-            # Grab every version string (e.g. 21.46.522 / 9.46.51), newest first
-            # Only the newest supported version: no falling back to older ones
-            grep -oE '\b[0-9]{1,2}\.[0-9]{2}\.[0-9]{2,3}\b' versions.txt | sort -uVr | head -n 1 > candidates.txt
+            # Keep the version string exactly as the bundle names it, e.g.
+            # "21.49.127-SECONDARY", newest first: no falling back to older versions.
+            sed -n 's/^[[:space:]]*\([0-9][0-9A-Za-z._-]*\)[[:space:]]*(.*$/\1/p' versions.txt \
+              | sort -uVr | head -n 1 > target.txt || true
+            if [ ! -s target.txt ]; then
+              grep -oE '\b[0-9]{1,2}\.[0-9]{2}\.[0-9]{2,3}\b' versions.txt | sort -uVr | head -n 1 > target.txt || true
+            fi
+            [ -s target.txt ] || { echo "::error::No supported $APP versions found"; tail -20 versions.txt; exit 1; }
+            FULL=$(head -n 1 target.txt)
+            BASE=$(printf '%s\n' "$FULL" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+            [ -n "$BASE" ] || BASE="$FULL"
+            echo "$BASE" > candidates.txt
+          fi
+          # Bundles sometimes name a build variant of the same app version
+          # ("21.49.127-SECONDARY") while the stores only serve the plain
+          # "21.49.127" APK. Same version, different build name: skip the
+          # patch-bundle version check for this run instead of failing it.
+          sed -n 's/^[[:space:]]*\([0-9][0-9A-Za-z._-]*\)[[:space:]]*(.*$/\1/p' versions.txt 2>/dev/null \
+            | sort -uVr | head -n 1 > target.txt || true
+          if [ -s target.txt ] && [ -s candidates.txt ]; then
+            FULL=$(head -n 1 target.txt)
+            BASE=$(printf '%s\n' "$FULL" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+            if [ -n "$BASE" ] && [ "$FULL" != "$BASE" ] && [ "$BASE" = "$(cat candidates.txt)" ]; then
+              AUTO_FORCE=true
+              echo "::warning::Morphe patches target $FULL; only the plain $BASE stock APK is available, so the patch-bundle version check is skipped (--force)."
+            fi
           fi
           [ -s candidates.txt ] || { echo "::error::No supported $APP versions found"; exit 1; }
-          echo "Target version: $(cat candidates.txt)"
+          echo "AUTO_FORCE=$AUTO_FORCE" >> "$GITHUB_ENV"
+          echo "Target version: $(cat candidates.txt) (patches target: ${FULL:-$(cat candidates.txt)}, auto force: $AUTO_FORCE)"
 
       - name: Download stock ${{ matrix.app }} APK
         id: apk
@@ -1812,7 +1868,8 @@ jobs:
           GH_TOKEN: ${{ secrets.MORPHE_PAT }}
         run: |
           set -euo pipefail
-          NAME="${APP// /-}-${{ steps.apk.outputs.version }}-Morphe-${PATCH_TAG#v}-ROOT.apk"
+          PT="${PATCH_TAG_USED:-$PATCH_TAG}"
+          NAME="${APP// /-}-${{ steps.apk.outputs.version }}-Morphe-${PT#v}-ROOT.apk"
           NAME_NR="${NAME%-ROOT.apk}-NONROOT.apk"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           echo "name_nonroot=$NAME_NR" >> "$GITHUB_OUTPUT"
@@ -1864,7 +1921,7 @@ jobs:
           if [ "$SIGNATURE" = "original" ]; then PATCHED="out/unsigned.apk"; fi
 
           ARGS=(patch -p bins/patches.mpp -e "Disable Play Store updates" -d "GmsCore support" -d "Custom branding" -o "$PATCHED" -r out/result.json --continue-on-error)
-          if [ "${FORCE_PATCH:-false}" = "true" ]; then ARGS+=(--force); fi
+          if [ "${FORCE_PATCH:-false}" = "true" ] || [ "${AUTO_FORCE:-false}" = "true" ]; then ARGS+=(--force); fi
           if [ -n "$STRIPLIBS" ]; then ARGS+=(--striplibs "$STRIPLIBS"); fi
           if [ "$SIGNATURE" = "original" ]; then
             # Build unsigned, then put the stock APK's Google signing block back on it
@@ -1938,7 +1995,7 @@ jobs:
           # unsigned so "Check for updates" can be added like the ROOT build, then
           # aligned and signed with the build keystore.
           ARGS=(patch -p bins/patches.mpp -e "Disable Play Store updates" -d "Custom branding" -o "$PATCHED_NR" -r out/result-nonroot.json --continue-on-error --unsigned)
-          if [ "${FORCE_PATCH:-false}" = "true" ]; then ARGS+=(--force); fi
+          if [ "${FORCE_PATCH:-false}" = "true" ] || [ "${AUTO_FORCE:-false}" = "true" ]; then ARGS+=(--force); fi
           if [ -n "$STRIPLIBS" ]; then ARGS+=(--striplibs "$STRIPLIBS"); fi
           java -jar bins/morphe.jar "${ARGS[@]}" "${{ steps.apk.outputs.file }}"
 
@@ -2029,7 +2086,7 @@ jobs:
             *)       PKG_NR="" ;;
           esac
           {
-            echo "### $APP ${{ steps.apk.outputs.version }}"
+            echo "### $APP ${{ steps.apk.outputs.version }} · patches ${PATCH_TAG_USED:-$PATCH_TAG}"
             echo "ROOT package: \`$PKG\` (original, no MicroG, original Google signature with signature=original)."
             if [ -n "$PKG_NR" ]; then
               echo "NONROOT package: \`$PKG_NR\` (\`GmsCore support\` on; install a GmsCore/MicroG app separately to sign in)."
@@ -3673,6 +3730,26 @@ jobs:
             fi
           done
 
+          # Reuse the previous release's notes for an app that was not rebuilt
+          # this run, so the combined notes never describe it with the wrong
+          # patches (a carried-over APK keeps the patch version it was built with).
+          PREV_BODY=$(gh release view -R "$RELEASE_REPO" --json body --jq '.body' 2>/dev/null || true)
+          section() { printf '%s\n' "$PREV_BODY" | awk -v re="$1" 'BEGIN{s=0} $0 ~ re {s=1; print; next} s && /^### /{s=0} s{print}'; }
+          carry_notes() { # <id> <heading regex>
+            if [ -f "$1.md" ]; then return 0; fi
+            section "$2" > "$1.md" || true
+            if [ -s "$1.md" ]; then
+              echo "" >> "$1.md"
+              echo "_Carried over from the previous release: this run did not rebuild it._" >> "$1.md"
+            else
+              : > "$1.md"
+            fi
+            return 0
+          }
+          carry_notes youtube '^### YouTube [0-9]'
+          carry_notes music   '^### YouTube Music [0-9]'
+          carry_notes gboard  '^### Gboard [0-9]'
+
           # Always bundle the newest MicroG Re build (needed to sign in on the
           # NONROOT YouTube apps): the plain microg-<version>.apk asset of the
           # newest MorpheApp/MicroG-RE release.
@@ -3687,21 +3764,34 @@ jobs:
           done
           [ -n "$ok" ] || { echo "::error::Could not download $MICROG_ASSET from MorpheApp/MicroG-RE"; exit 1; }
 
-          YT=$(compgen -G 'YouTube-[0-9]*.apk' | head -n1 | sed -E 's/^YouTube-([^-]+)-.*/\1/' || true)
-          YTM=$(compgen -G 'YouTube-Music-*.apk' | head -n1 | sed -E 's/^YouTube-Music-([^-]+)-.*/\1/' || true)
+          patch_of() { compgen -G "$1" | head -n1 | sed -E 's/.*-Morphe-(.+)-(ROOT|NONROOT)\.apk$/\1/' || true; }
+          YT=$(compgen -G 'YouTube-[0-9]*-ROOT.apk' | head -n1 | sed -E 's/^YouTube-([^-]+)-.*/\1/' || true)
+          YTM=$(compgen -G 'YouTube-Music-*-ROOT.apk' | head -n1 | sed -E 's/^YouTube-Music-([^-]+)-.*/\1/' || true)
+          YTP=$(patch_of 'YouTube-[0-9]*-ROOT.apk')
+          YTMP=$(patch_of 'YouTube-Music-*-ROOT.apk')
 
           GB=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 | sed -E 's/^Gboard-([^-]+)-.*/\1/' || true)
-          GBP=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 | sed -E 's/.*-Morphe-(.+)-ROOT\.apk$/\1/' || true)
+          GBP=$(patch_of 'Gboard-*-ROOT.apk')
 
           TAG="morphe-${PATCH_TAG}"
           TITLE=""
-          if [ -n "$YT" ]; then TAG="$TAG-yt-$YT"; TITLE="YouTube $YT"; fi
-          if [ -n "$YTM" ]; then TAG="$TAG-ytm-$YTM"; TITLE="${TITLE:+$TITLE & }YouTube Music $YTM"; fi
+          # Add an app's real patch version to the tag when it differs from this
+          # run's patches channel (an app carried over from an older release).
+          if [ -n "$YT" ]; then
+            TAG="$TAG-yt-$YT"
+            if [ -n "$YTP" ] && [ "$YTP" != "${PATCH_TAG#v}" ]; then TAG="$TAG-p$YTP"; fi
+            TITLE="YouTube $YT"
+          fi
+          if [ -n "$YTM" ]; then
+            TAG="$TAG-ytm-$YTM"
+            if [ -n "$YTMP" ] && [ "$YTMP" != "${PATCH_TAG#v}" ]; then TAG="$TAG-p$YTMP"; fi
+            TITLE="${TITLE:+$TITLE & }YouTube Music $YTM"
+          fi
           if [ -n "$GB" ]; then TAG="$TAG-gb-$GB-p$GBP"; TITLE="${TITLE:+$TITLE & }Gboard $GB"; fi
           TITLE="$TITLE · Morphe $PATCH_TAG (Root + NonRoot)"
 
           {
-            echo "**Morphe patches (YouTube apps)** $PATCH_TAG · CLI $CLI_TAG"
+            echo "**Patches per app** YouTube ${YTP:-?} · YouTube Music ${YTMP:-?} · Gboard ${GBP:-?} · CLI $CLI_TAG"
             echo
             echo "YouTube apps settings entry: **$SETTINGS_TITLE**"
             echo
