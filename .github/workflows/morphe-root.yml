@@ -31,6 +31,10 @@ on:
         description: "YouTube Music version (empty = latest supported)"
         type: string
         default: ""
+      youtube_patches_tag:
+        description: "YouTube only: Morphe patches tag to build with (empty = the channel's newest). Use when the newest bundle does not patch YouTube correctly yet."
+        type: string
+        default: ""
       youtube_apk_url:
         description: "Optional: direct link to a stock YouTube APK"
         type: string
@@ -182,7 +186,7 @@ jobs:
       GPLAY_AAS_TOKEN: ${{ secrets.GPLAY_AAS_TOKEN }}
       OFFICIAL_CERTS: ${{ matrix.certs }}
       CLI_TAG: ${{ needs.plan.outputs.cli_tag }}
-      PATCH_TAG: ${{ needs.plan.outputs.patch_tag }}
+      PATCH_TAG: ${{ matrix.id == 'youtube' && inputs.youtube_patches_tag || needs.plan.outputs.patch_tag }}
       APP_VERSION: ${{ matrix.id == 'youtube' && inputs.youtube_version || matrix.id == 'music' && inputs.music_version || '' }}
       APK_URL: ${{ matrix.id == 'youtube' && inputs.youtube_apk_url || matrix.id == 'music' && inputs.music_apk_url || '' }}
     steps:
