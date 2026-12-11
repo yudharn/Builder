@@ -1793,8 +1793,31 @@ jobs:
           echo "AUTO_FORCE=$AUTO_FORCE" >> "$GITHUB_ENV"
           echo "Target version: $(cat candidates.txt) (patches target: ${FULL:-$(cat candidates.txt)}, auto force: $AUTO_FORCE)"
 
+      - name: Check the latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.MORPHE_PAT }}
+        run: |
+          set -euo pipefail
+          PT="${PATCH_TAG_USED:-$PATCH_TAG}"
+          TARGET=$(head -n 1 candidates.txt)
+          NAME="${APP// /-}-$TARGET-Morphe-${PT#v}-ROOT.apk"
+          NAME_NR="${NAME%-ROOT.apk}-NONROOT.apk"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "name_nonroot=$NAME_NR" >> "$GITHUB_OUTPUT"
+          mkdir -p out
+          HAVE=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.assets[].name' 2>/dev/null || true)
+          if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$NAME" <<< "$HAVE" && grep -qxF "$NAME_NR" <<< "$HAVE"; then
+            echo "$NAME and $NAME_NR are already in the latest release; skipping this app (the release job carries them over)."
+            echo "reused" > "out/$TAG_PREFIX.status"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download stock ${{ matrix.app }} APK
         id: apk
+        if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
           mkdir -p apk
@@ -1861,29 +1884,6 @@ jobs:
           ls -la apk
           echo "file=$GOT" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-
-      - name: Check the latest release
-        id: check
-        env:
-          GH_TOKEN: ${{ secrets.MORPHE_PAT }}
-        run: |
-          set -euo pipefail
-          PT="${PATCH_TAG_USED:-$PATCH_TAG}"
-          NAME="${APP// /-}-${{ steps.apk.outputs.version }}-Morphe-${PT#v}-ROOT.apk"
-          NAME_NR="${NAME%-ROOT.apk}-NONROOT.apk"
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "name_nonroot=$NAME_NR" >> "$GITHUB_OUTPUT"
-          mkdir -p out
-          HAVE=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.assets[].name' 2>/dev/null || true)
-          if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$NAME" <<< "$HAVE" && grep -qxF "$NAME_NR" <<< "$HAVE"; then
-            echo "$NAME and $NAME_NR are already in the latest release, reusing them instead of rebuilding."
-            gh release download -R "$RELEASE_REPO" -p "$NAME" -D out --clobber
-            gh release download -R "$RELEASE_REPO" -p "$NAME_NR" -D out --clobber
-            echo "reused" > "out/$TAG_PREFIX.status"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Prepare keystore
         if: steps.check.outputs.skip != 'true' && env.SIGNATURE == 'custom'
@@ -2163,9 +2163,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           HAVE=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.assets[].name' 2>/dev/null || true)
           if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$APK_NAME" <<< "$HAVE" && grep -qxF "$APK_NAME_NONROOT" <<< "$HAVE"; then
-            echo "$APK_NAME and $APK_NAME_NONROOT are already in the latest release, reusing them instead of rebuilding."
-            gh release download -R "$RELEASE_REPO" -p "$APK_NAME" -D "$RUNNER_TEMP/out" --clobber
-            gh release download -R "$RELEASE_REPO" -p "$APK_NAME_NONROOT" -D "$RUNNER_TEMP/out" --clobber
+            echo "$APK_NAME and $APK_NAME_NONROOT are already in the latest release; skipping Gboard (the release job carries it over)."
             echo "reused" > "$RUNNER_TEMP/out/gboard.status"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
