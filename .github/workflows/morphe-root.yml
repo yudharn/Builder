@@ -2121,6 +2121,14 @@ jobs:
               echo; echo "⚠️ Non-root build: patches that failed to apply:"; while read -r l; do echo "- $l"; done <<< "$FAILED_NR"
             fi
           } > "out/$TAG_PREFIX.md"
+          # Surface patch regressions in the run itself, so a bundle that keeps
+          # working but drops patches is noticed without reading the release.
+          if [ -n "$FAILED" ]; then
+            echo "::warning::$APP: $(grep -c . <<< "$FAILED") patch(es) failed to apply in the ROOT build"
+          fi
+          if [ -n "$FAILED_NR" ]; then
+            echo "::warning::$APP: $(grep -c . <<< "$FAILED_NR") patch(es) failed to apply in the NONROOT build"
+          fi
           echo "built" > "out/$TAG_PREFIX.status"
           rm -f out/result.json out/result-nonroot.json
 
