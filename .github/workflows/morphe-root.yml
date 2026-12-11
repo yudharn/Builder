@@ -1262,25 +1262,12 @@ jobs:
                   u.tag = release.optString("tag_name", "");
                   u.releaseUrl = release.optString("html_url", "https://github.com/" + REPO + "/releases/latest");
 
-                  // Tag: morphe-v<patches>-yt-<version>-ytm-<version>[-gb-...]
-                  Matcher v = Pattern.compile("-" + app.key + "-([0-9.]+[0-9])").matcher(u.tag);
-                  Matcher p = Pattern.compile("^morphe-v(.+?)-yt-").matcher(u.tag);
-                  if (!v.find()) {
-                      u.error = "The latest release has no " + app.name + " build.";
-                      return u;
-                  }
-                  u.remoteVersion = v.group(1);
-                  u.remotePatches = p.find() ? p.group(1) : "";
                   u.skipped = u.tag.equals(prefs(context).getString(PREF_SKIPPED, ""));
 
-                  u.installedVersion = installedVersion(context);
-                  u.installedPatches = installedPatchesVersion();
-
-                  int cmp = compareNumbers(u.remoteVersion, u.installedVersion);
-                  u.newer = cmp > 0
-                          || (cmp == 0 && !u.remotePatches.isEmpty() && !u.installedPatches.isEmpty()
-                          && comparePatches(u.remotePatches, u.installedPatches) > 0);
-
+                  // The release tag carries the newest Morphe bundle, but a release reuses the
+                  // previous APK for an app whose bundle did not change (for example a tag with
+                  // patches 2.6.0-dev.9 while the YouTube asset is still 2.6.0-dev.7). Reading the
+                  // versions from the asset name keeps "New" equal to what Download delivers.
                   JSONArray assets = release.optJSONArray("assets");
                   Pattern wanted = Pattern.compile(app.assetPattern);
                   for (int i = 0; assets != null && i < assets.length(); i++) {
@@ -1293,6 +1280,25 @@ jobs:
                           break;
                       }
                   }
+                  if (u.assetName == null) {
+                      u.error = "The latest release has no " + app.name + " build.";
+                      return u;
+                  }
+                  String[] assetVersions = assetVersions(u.assetName);
+                  if (assetVersions == null) {
+                      u.error = "Could not read the version of " + u.assetName + ".";
+                      return u;
+                  }
+                  u.remoteVersion = assetVersions[0];
+                  u.remotePatches = assetVersions[1];
+
+                  u.installedVersion = installedVersion(context);
+                  u.installedPatches = installedPatchesVersion();
+
+                  int cmp = compareNumbers(u.remoteVersion, u.installedVersion);
+                  u.newer = cmp > 0
+                          || (cmp == 0 && !u.remotePatches.isEmpty() && !u.installedPatches.isEmpty()
+                          && comparePatches(u.remotePatches, u.installedPatches) > 0);
                   return u;
               }
 
@@ -1407,6 +1413,28 @@ jobs:
 
               private static SharedPreferences prefs(Context context) {
                   return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              /**
+               * {app version, patches version} read from a release asset name such as
+               * "YouTube-Music-9.49.53-Morphe-2.6.0-dev.9-NONROOT.apk", or null when the name
+               * does not follow that pattern.
+               */
+              private static String[] assetVersions(String name) {
+                  String base = name.endsWith(".apk") ? name.substring(0, name.length() - 4) : name;
+                  int mi = base.indexOf("-Morphe-");
+                  if (mi < 0) return null;
+                  String head = base.substring(0, mi);
+                  int dash = head.lastIndexOf('-');
+                  String version = dash >= 0 ? head.substring(dash + 1) : "";
+                  String patches = base.substring(mi + "-Morphe-".length());
+                  if (patches.endsWith("-ROOT")) {
+                      patches = patches.substring(0, patches.length() - "-ROOT".length());
+                  } else if (patches.endsWith("-NONROOT")) {
+                      patches = patches.substring(0, patches.length() - "-NONROOT".length());
+                  }
+                  if (version.isEmpty() || patches.isEmpty()) return null;
+                  return new String[]{version, patches};
               }
 
               private static String installedVersion(Context context) {
@@ -2609,25 +2637,12 @@ jobs:
                   u.tag = release.optString("tag_name", "");
                   u.releaseUrl = release.optString("html_url", "https://github.com/" + REPO + "/releases/latest");
 
-                  // Tag: morphe-v<patches>-yt-<version>-ytm-<version>-gb-<version>-p<gboard patches>
-                  Matcher v = Pattern.compile("-" + app.key + "-([0-9.]+[0-9])").matcher(u.tag);
-                  Matcher p = Pattern.compile("-p([0-9]+(?:\\.[0-9]+)*(?:-dev\\.[0-9]+)?)$").matcher(u.tag);
-                  if (!v.find()) {
-                      u.error = "The latest release has no " + app.name + " build.";
-                      return u;
-                  }
-                  u.remoteVersion = v.group(1);
-                  u.remotePatches = p.find() ? p.group(1) : "";
                   u.skipped = u.tag.equals(prefs(context).getString(PREF_SKIPPED, ""));
 
-                  u.installedVersion = installedVersion(context);
-                  u.installedPatches = installedPatchesVersion();
-
-                  int cmp = compareNumbers(u.remoteVersion, u.installedVersion);
-                  u.newer = cmp > 0
-                          || (cmp == 0 && !u.remotePatches.isEmpty() && !u.installedPatches.isEmpty()
-                          && comparePatches(u.remotePatches, u.installedPatches) > 0);
-
+                  // The release tag carries the newest Morphe bundle, but a release reuses the
+                  // previous APK for an app whose bundle did not change (for example a tag with
+                  // patches 2.6.0-dev.9 while the YouTube asset is still 2.6.0-dev.7). Reading the
+                  // versions from the asset name keeps "New" equal to what Download delivers.
                   JSONArray assets = release.optJSONArray("assets");
                   Pattern wanted = Pattern.compile(app.assetPattern);
                   for (int i = 0; assets != null && i < assets.length(); i++) {
@@ -2640,6 +2655,25 @@ jobs:
                           break;
                       }
                   }
+                  if (u.assetName == null) {
+                      u.error = "The latest release has no " + app.name + " build.";
+                      return u;
+                  }
+                  String[] assetVersions = assetVersions(u.assetName);
+                  if (assetVersions == null) {
+                      u.error = "Could not read the version of " + u.assetName + ".";
+                      return u;
+                  }
+                  u.remoteVersion = assetVersions[0];
+                  u.remotePatches = assetVersions[1];
+
+                  u.installedVersion = installedVersion(context);
+                  u.installedPatches = installedPatchesVersion();
+
+                  int cmp = compareNumbers(u.remoteVersion, u.installedVersion);
+                  u.newer = cmp > 0
+                          || (cmp == 0 && !u.remotePatches.isEmpty() && !u.installedPatches.isEmpty()
+                          && comparePatches(u.remotePatches, u.installedPatches) > 0);
                   return u;
               }
 
@@ -2754,6 +2788,28 @@ jobs:
 
               private static SharedPreferences prefs(Context context) {
                   return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              /**
+               * {app version, patches version} read from a release asset name such as
+               * "YouTube-Music-9.49.53-Morphe-2.6.0-dev.9-NONROOT.apk", or null when the name
+               * does not follow that pattern.
+               */
+              private static String[] assetVersions(String name) {
+                  String base = name.endsWith(".apk") ? name.substring(0, name.length() - 4) : name;
+                  int mi = base.indexOf("-Morphe-");
+                  if (mi < 0) return null;
+                  String head = base.substring(0, mi);
+                  int dash = head.lastIndexOf('-');
+                  String version = dash >= 0 ? head.substring(dash + 1) : "";
+                  String patches = base.substring(mi + "-Morphe-".length());
+                  if (patches.endsWith("-ROOT")) {
+                      patches = patches.substring(0, patches.length() - "-ROOT".length());
+                  } else if (patches.endsWith("-NONROOT")) {
+                      patches = patches.substring(0, patches.length() - "-NONROOT".length());
+                  }
+                  if (version.isEmpty() || patches.isEmpty()) return null;
+                  return new String[]{version, patches};
               }
 
               private static String installedVersion(Context context) {
