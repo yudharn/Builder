@@ -2086,7 +2086,8 @@ jobs:
             *)       PKG_NR="" ;;
           esac
           {
-            echo "### $APP ${{ steps.apk.outputs.version }} · patches ${PATCH_TAG_USED:-$PATCH_TAG}"
+            PTN="${PATCH_TAG_USED:-$PATCH_TAG}"
+            echo "### $APP ${{ steps.apk.outputs.version }} · patches ${PTN#v}"
             echo "ROOT package: \`$PKG\` (original, no MicroG, original Google signature with signature=original)."
             if [ -n "$PKG_NR" ]; then
               echo "NONROOT package: \`$PKG_NR\` (\`GmsCore support\` on; install a GmsCore/MicroG app separately to sign in)."
@@ -3730,25 +3731,45 @@ jobs:
             fi
           done
 
+          patch_of() { compgen -G "$1" | head -n1 | sed -E 's/.*-Morphe-(.+)-(ROOT|NONROOT)\.apk$/\1/' || true; }
+          YT=$(compgen -G 'YouTube-[0-9]*-ROOT.apk' | head -n1 | sed -E 's/^YouTube-([^-]+)-.*/\1/' || true)
+          YTM=$(compgen -G 'YouTube-Music-*-ROOT.apk' | head -n1 | sed -E 's/^YouTube-Music-([^-]+)-.*/\1/' || true)
+          YTP=$(patch_of 'YouTube-[0-9]*-ROOT.apk')
+          YTMP=$(patch_of 'YouTube-Music-*-ROOT.apk')
+
+          GB=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 | sed -E 's/^Gboard-([^-]+)-.*/\1/' || true)
+          GBP=$(patch_of 'Gboard-*-ROOT.apk')
+
           # Reuse the previous release's notes for an app that was not rebuilt
           # this run, so the combined notes never describe it with the wrong
           # patches (a carried-over APK keeps the patch version it was built with).
-          PREV_BODY=$(gh release view -R "$RELEASE_REPO" --json body --jq '.body' 2>/dev/null || true)
+          PREV_BODY=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.body' 2>/dev/null || true)
+          [ -n "$PREV_BODY" ] || echo "::warning::Could not read the previous release notes; carried-over apps get a short note instead"
           section() { printf '%s\n' "$PREV_BODY" | awk -v re="$1" 'BEGIN{s=0} $0 ~ re {s=1; print; next} s && /^### /{s=0} s{print}'; }
-          carry_notes() { # <id> <heading regex>
+          carry_notes() { # <id> <display name> <heading regex>
             if [ -f "$1.md" ]; then return 0; fi
-            section "$2" > "$1.md" || true
-            if [ -s "$1.md" ]; then
-              echo "" >> "$1.md"
-              echo "_Carried over from the previous release: this run did not rebuild it._" >> "$1.md"
-            else
-              : > "$1.md"
+            section "$3" > "$1.md" || true
+            if [ ! -s "$1.md" ]; then
+              # Nothing reusable in the previous notes: write a short, correct one.
+              v=""; p=""
+              case "$1" in
+                youtube) v="$YT"; p="$YTP" ;;
+                music)   v="$YTM"; p="$YTMP" ;;
+                gboard)  v="$GB"; p="$GBP" ;;
+              esac
+              {
+                echo "### $2 $v · patches ${p#v}"
+                echo "ROOT and NONROOT packages are unchanged."
+                echo "Play Store updates are disabled in both builds; update from this repo instead."
+              } > "$1.md"
             fi
+            echo "" >> "$1.md"
+            echo "_Carried over from the previous release: this run did not rebuild it._" >> "$1.md"
             return 0
           }
-          carry_notes youtube '^### YouTube [0-9]'
-          carry_notes music   '^### YouTube Music [0-9]'
-          carry_notes gboard  '^### Gboard [0-9]'
+          carry_notes youtube 'YouTube' '^### YouTube [0-9]'
+          carry_notes music   'YouTube Music' '^### YouTube Music [0-9]'
+          carry_notes gboard  'Gboard' '^### Gboard [0-9]'
 
           # Always bundle the newest MicroG Re build (needed to sign in on the
           # NONROOT YouTube apps): the plain microg-<version>.apk asset of the
@@ -3763,15 +3784,6 @@ jobs:
             echo "::warning::MicroG download attempt $try failed, retrying"; sleep 5
           done
           [ -n "$ok" ] || { echo "::error::Could not download $MICROG_ASSET from MorpheApp/MicroG-RE"; exit 1; }
-
-          patch_of() { compgen -G "$1" | head -n1 | sed -E 's/.*-Morphe-(.+)-(ROOT|NONROOT)\.apk$/\1/' || true; }
-          YT=$(compgen -G 'YouTube-[0-9]*-ROOT.apk' | head -n1 | sed -E 's/^YouTube-([^-]+)-.*/\1/' || true)
-          YTM=$(compgen -G 'YouTube-Music-*-ROOT.apk' | head -n1 | sed -E 's/^YouTube-Music-([^-]+)-.*/\1/' || true)
-          YTP=$(patch_of 'YouTube-[0-9]*-ROOT.apk')
-          YTMP=$(patch_of 'YouTube-Music-*-ROOT.apk')
-
-          GB=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 | sed -E 's/^Gboard-([^-]+)-.*/\1/' || true)
-          GBP=$(patch_of 'Gboard-*-ROOT.apk')
 
           TAG="morphe-${PATCH_TAG}"
           TITLE=""
