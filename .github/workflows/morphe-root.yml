@@ -3986,10 +3986,13 @@ jobs:
                 return 1
               fi
             done
-            id=$(gh api "repos/$RELEASE_REPO/releases/tags/$draft" --jq .id 2>/dev/null || true)
-            if [ -z "$id" ]; then
-              echo "::error::Draft release $draft has all assets but could not be looked up"; return 1
-            fi
+            # /releases/tags/<tag> hides drafts, so find the draft in the full list.
+            id=$(gh api "repos/$RELEASE_REPO/releases?per_page=50" 2>/dev/null \
+              --jq ".[] | select(.draft and .tag_name == \"$draft\") | .id" | head -n1 || true)
+            case "$id" in
+              ""|*[!0-9]*)
+                echo "::error::Draft release $draft has all assets but could not be looked up (id='$id')"; return 1 ;;
+            esac
             # Every asset is up: replace a release that already uses this tag, then rename
             # the draft to the real tag and publish it latest (or not, for Gboard-only).
             gh release delete "$tag" -R "$RELEASE_REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
