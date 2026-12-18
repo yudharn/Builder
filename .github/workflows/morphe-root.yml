@@ -3961,6 +3961,60 @@ jobs:
           GB=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 | sed -E 's/^Gboard-([^-]+)-.*/\1/' || true)
           GBP=$(patch_of 'Gboard-*-ROOT.apk')
 
+          # Publish a release only once every asset has uploaded: assets go to a draft under a
+          # temporary tag first, and the live tag is swapped in only at the end. A failed or
+          # timed-out upload therefore never deletes the release that is currently published.
+          upload_release() { # <tag> <title> <notes-file> <latest true|false> <asset>...
+            local tag="$1" title="$2" notes="$3" latest="$4"
+            shift 4
+            local draft="${tag}-draft-${GITHUB_RUN_ID:-0}"
+            local f attempt ok id try
+            gh release delete "$draft" -R "$RELEASE_REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
+            if ! gh release create "$draft" -R "$RELEASE_REPO" --draft --title "$title" --notes-file "$notes" >/dev/null; then
+              echo "::error::Could not create a draft release for $tag"; return 1
+            fi
+            for f in "$@"; do
+              ok=0
+              for attempt in 1 2 3 4 5; do
+                if gh release upload "$draft" "$f" -R "$RELEASE_REPO" --clobber >/dev/null 2>&1; then ok=1; break; fi
+                echo "::warning::Uploading $(basename "$f") failed (attempt $attempt/5), retrying"
+                sleep $((attempt * 10))
+              done
+              if [ "$ok" != 1 ]; then
+                echo "::error::Could not upload $(basename "$f"); the previous release was left untouched"
+                gh release delete "$draft" -R "$RELEASE_REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
+                return 1
+              fi
+            done
+            id=$(gh api "repos/$RELEASE_REPO/releases/tags/$draft" --jq .id 2>/dev/null || true)
+            if [ -z "$id" ]; then
+              echo "::error::Draft release $draft has all assets but could not be looked up"; return 1
+            fi
+            # Every asset is up: replace a release that already uses this tag, then rename
+            # the draft to the real tag and publish it latest (or not, for Gboard-only).
+            gh release delete "$tag" -R "$RELEASE_REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
+            for try in 1 2 3; do
+              if gh api -X PATCH "repos/$RELEASE_REPO/releases/$id" \
+                   -F "tag_name=$tag" -F draft=false -f "make_latest=$latest" >/dev/null; then
+                if [ "$latest" = "true" ]; then
+                  local got
+                  got=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)
+                  if [ "$got" != "$tag" ]; then
+                    gh release edit "$tag" -R "$RELEASE_REPO" --latest >/dev/null 2>&1 || true
+                    got=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)
+                    [ "$got" = "$tag" ] || echo "::warning::Published $tag but releases/latest is '${got:-unknown}'"
+                  fi
+                fi
+                echo "Published $tag"
+                return 0
+              fi
+              echo "::warning::Publishing $tag failed (attempt $try/3)"
+              sleep $((try * 10))
+            done
+            echo "::error::All assets are uploaded as draft release $draft; publishing $tag failed, publish it manually"
+            return 1
+          }
+
           # Reuse the previous release's notes for an app that was not rebuilt
           # this run, so the combined notes never describe it with the wrong
           # patches (a carried-over APK keeps the patch version it was built with).
@@ -4056,10 +4110,7 @@ jobs:
             echo '```'
           } > notes.md
 
-          gh release delete "$TAG" -R "$RELEASE_REPO" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$TAG" -R "$RELEASE_REPO" --latest \
-            --title "$TITLE" --notes-file notes.md \
-            ./*.apk
+          upload_release "$TAG" "$TITLE" notes.md true ./*.apk
 
           # Separate Gboard-only release holding both Gboard variants. Kept out of
           # "latest" (--latest=false) so the YouTube apps' update check still points
@@ -4081,9 +4132,7 @@ jobs:
                 sha256sum "$GBROOT" "$GBNONROOT"
                 echo '```'
               } > gboard-only-notes.md
-              gh release delete "$GTAG" -R "$RELEASE_REPO" --yes --cleanup-tag 2>/dev/null || true
-              gh release create "$GTAG" -R "$RELEASE_REPO" --latest=false \
-                --title "Gboard $GB · Morphe $GBP (Root + NonRoot)" --notes-file gboard-only-notes.md \
+              upload_release "$GTAG" "Gboard $GB · Morphe $GBP (Root + NonRoot)" gboard-only-notes.md false \
                 "$GBROOT" "$GBNONROOT"
             else
               echo "::warning::Gboard-only release skipped: ROOT='$GBROOT' NONROOT='$GBNONROOT' GB='$GB'"
