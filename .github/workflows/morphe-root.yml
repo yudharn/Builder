@@ -253,12 +253,14 @@ jobs:
 
           usage: keep_original_signature.py <stock.apk|.apkm|.xapk|.apks> <patched-unsigned.apk> <out.apk>
           """
+          import hashlib
           import io
           import struct
           import sys
           import zipfile
 
           MAGIC = b"APK Sig Block 42"
+          SCHEMES = {0x7109871a: "v2", 0xf05368c0: "v3", 0x1b93ad61: "v3.1"}
 
 
           def locate(d):
@@ -289,6 +291,64 @@ jobs:
                   return z.read(main)
 
 
+          def u32(b, o):
+              return struct.unpack_from("<I", b, o)[0]
+
+
+          def lp(b, o):
+              n = u32(b, o)
+              return b[o + 4:o + 4 + n], o + 4 + n
+
+
+          def pairs_of(d):
+              start, cd, _, _ = locate(d)
+              if start == cd:
+                  return {}
+              out = {}
+              off = start + 8
+              end = cd - 24
+              while off < end:
+                  ln = struct.unpack_from("<Q", d, off)[0]
+                  off += 8
+                  pid = u32(d, off)
+                  out[pid] = d[off + 4:off + ln]
+                  off += ln
+              return out
+
+
+          def signer_cert(value):
+              """First signer's X.509 certificate of a v2/v3/v3.1 scheme block."""
+              seq, _ = lp(value, 0)
+              signer, _ = lp(seq, 0)
+              signed, _ = lp(signer, 0)
+              _, o = lp(signed, 0)          # digests
+              certs, _ = lp(signed, o)
+              cert, _ = lp(certs, 0)
+              return cert
+
+
+          def verify(out, stock_block):
+              # Structural guard: the output must carry the stock block unchanged and at least one
+              # v2/v3/v3.1 scheme with parseable signer certificate. The digest cannot match the
+              # modified contents (that is how "original signature" APKs work), so failure here means
+              # the block was misplaced or the stock APK switched to a scheme we cannot carry.
+              d = open(out, "rb").read()
+              start, cd, _, _ = locate(d)
+              if d[start:cd] != stock_block:
+                  sys.exit("verification failed: the APK Signing Block in the output differs from the stock APK")
+              pairs = pairs_of(d)
+              certs = []
+              for pid, name in SCHEMES.items():
+                  if pid in pairs:
+                      certs.append((name, signer_cert(pairs[pid])))
+              if not certs:
+                  sys.exit("verification failed: no v2/v3/v3.1 signature scheme in the output")
+              for name, cert in certs:
+                  print(f"signature {name}: verifier cert sha256={hashlib.sha256(cert).hexdigest()}")
+              print("signature block verified: copied unchanged from the stock APK; contents digest "
+                    "mismatch is expected (installing needs signature verification disabled, e.g. CorePatch)")
+
+
           def main():
               stock, patched, out = sys.argv[1:4]
               s = base_apk(stock)
@@ -313,6 +373,7 @@ jobs:
 
               open(out, "wb").write(new)
               print(f"signing block copied ({len(block)} bytes) -> {out}")
+              verify(out, block)
 
 
           if __name__ == "__main__":
@@ -1356,6 +1417,9 @@ jobs:
                   msg.append("\nInstalled: ").append(u.installedVersion);
                   if (!u.installedPatches.isEmpty()) msg.append(" (patches ").append(u.installedPatches).append(")");
                   if (u.assetSize > 0) msg.append("\n\nDownload size: ").append(String.valueOf(u.assetSize / (1024 * 1024))).append(" MB");
+                  if (u.assetName != null && u.assetName.endsWith("-ROOT.apk")) {
+                      msg.append("\n\nROOT build keeps Google's signature, so installing it needs CorePatch (or another signature check bypass) enabled on the device; without it, install the NONROOT build instead.");
+                  }
                   appendReleaseLink(activity, msg, u.releaseUrl);
 
                   AlertDialog.Builder b = new AlertDialog.Builder(activity)
@@ -2144,7 +2208,7 @@ jobs:
           {
             PTN="${PATCH_TAG_USED:-$PATCH_TAG}"
             echo "### $APP ${{ steps.apk.outputs.version }} · patches ${PTN#v}"
-            echo "ROOT package: \`$PKG\` (original, no MicroG, original Google signature with signature=original)."
+            echo "ROOT package: \`$PKG\` (original, no MicroG, original Google signature with signature=original; Android's installer will reject it unless signature verification is disabled on the device, e.g. CorePatch - otherwise install NONROOT)."
             if [ -n "$PKG_NR" ]; then
               echo "NONROOT package: \`$PKG_NR\` (\`GmsCore support\` on; install a GmsCore/MicroG app separately to sign in)."
             fi
@@ -2822,6 +2886,9 @@ jobs:
                   msg.append("\nInstalled: ").append(u.installedVersion);
                   if (!u.installedPatches.isEmpty()) msg.append(" (patches ").append(u.installedPatches).append(")");
                   if (u.assetSize > 0) msg.append("\n\nDownload size: ").append(String.valueOf(u.assetSize / (1024 * 1024))).append(" MB");
+                  if (u.assetName != null && u.assetName.endsWith("-ROOT.apk")) {
+                      msg.append("\n\nROOT build keeps Google's signature, so installing it needs CorePatch (or another signature check bypass) enabled on the device; without it, install the NONROOT build instead.");
+                  }
                   appendReleaseLink(activity, msg, u.releaseUrl);
 
                   AlertDialog.Builder b = new AlertDialog.Builder(activity)
@@ -3084,12 +3151,14 @@ jobs:
 
           usage: keep_original_signature.py <stock.apk|.apkm|.xapk|.apks> <patched-unsigned.apk> <out.apk>
           """
+          import hashlib
           import io
           import struct
           import sys
           import zipfile
 
           MAGIC = b"APK Sig Block 42"
+          SCHEMES = {0x7109871a: "v2", 0xf05368c0: "v3", 0x1b93ad61: "v3.1"}
 
 
           def locate(d):
@@ -3120,6 +3189,64 @@ jobs:
                   return z.read(main)
 
 
+          def u32(b, o):
+              return struct.unpack_from("<I", b, o)[0]
+
+
+          def lp(b, o):
+              n = u32(b, o)
+              return b[o + 4:o + 4 + n], o + 4 + n
+
+
+          def pairs_of(d):
+              start, cd, _, _ = locate(d)
+              if start == cd:
+                  return {}
+              out = {}
+              off = start + 8
+              end = cd - 24
+              while off < end:
+                  ln = struct.unpack_from("<Q", d, off)[0]
+                  off += 8
+                  pid = u32(d, off)
+                  out[pid] = d[off + 4:off + ln]
+                  off += ln
+              return out
+
+
+          def signer_cert(value):
+              """First signer's X.509 certificate of a v2/v3/v3.1 scheme block."""
+              seq, _ = lp(value, 0)
+              signer, _ = lp(seq, 0)
+              signed, _ = lp(signer, 0)
+              _, o = lp(signed, 0)          # digests
+              certs, _ = lp(signed, o)
+              cert, _ = lp(certs, 0)
+              return cert
+
+
+          def verify(out, stock_block):
+              # Structural guard: the output must carry the stock block unchanged and at least one
+              # v2/v3/v3.1 scheme with parseable signer certificate. The digest cannot match the
+              # modified contents (that is how "original signature" APKs work), so failure here means
+              # the block was misplaced or the stock APK switched to a scheme we cannot carry.
+              d = open(out, "rb").read()
+              start, cd, _, _ = locate(d)
+              if d[start:cd] != stock_block:
+                  sys.exit("verification failed: the APK Signing Block in the output differs from the stock APK")
+              pairs = pairs_of(d)
+              certs = []
+              for pid, name in SCHEMES.items():
+                  if pid in pairs:
+                      certs.append((name, signer_cert(pairs[pid])))
+              if not certs:
+                  sys.exit("verification failed: no v2/v3/v3.1 signature scheme in the output")
+              for name, cert in certs:
+                  print(f"signature {name}: verifier cert sha256={hashlib.sha256(cert).hexdigest()}")
+              print("signature block verified: copied unchanged from the stock APK; contents digest "
+                    "mismatch is expected (installing needs signature verification disabled, e.g. CorePatch)")
+
+
           def main():
               stock, patched, out = sys.argv[1:4]
               s = base_apk(stock)
@@ -3144,6 +3271,7 @@ jobs:
 
               open(out, "wb").write(new)
               print(f"signing block copied ({len(block)} bytes) -> {out}")
+              verify(out, block)
 
 
           if __name__ == "__main__":
