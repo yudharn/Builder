@@ -1,0 +1,22 @@
+diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
+index 3e2b985..d7c8b34 100644
+--- a/scripts/kallsyms.c
++++ b/scripts/kallsyms.c
+@@ -75,6 +75,8 @@ static struct sym_arr token_syms[0x10000];
+ static unsigned char best_table[256][2];
+ static unsigned char best_table_len[256];
+ 
++static int ksu_susfs_symbol_hide;
++
+ static unsigned int sym_arr_last(const struct sym_arr *arr)
+ {
+ 	return arr->cnt ? arr->sym_indexes[arr->cnt - 1] : UINT_MAX;
+@@ -111,7 +113,7 @@ static void sym_arr_free(struct sym_arr *arr)
+ static void usage(void)
+ {
+ 	fprintf(stderr, "Usage: kallsyms [--all-symbols] "
+-			"[--base-relative] < in.map > out.S\n");
++			"[--base-relative] [--ksu-susfs-symbol-hide] < in.map > out.S\n");
+ 	exit(1);
+ }
+ 

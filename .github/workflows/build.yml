@@ -568,7 +568,36 @@ jobs:
             echo "==> SUSFS: detected version ${SUSFS_VERSION_TAG:-unknown} from susfs.h"
 
             cd ..
-            patch -p1 < 50_add_susfs_in_gki-android12-5.10.patch
+            # Apply the SUSFS kernel patch. It is generated against GKI upstream, so a kernel
+            # source change can shift context and some hunks may not apply as-is. The local
+            # adaptations live in .github/susfs-fixups/*.patch and are applied only for files
+            # that the main patch left rejected hunks in; anything still rejected fails the build.
+            SUSFS_PATCH_RC=0
+            patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_gki-android12-5.10.patch || SUSFS_PATCH_RC=$?
+            if [[ "$SUSFS_PATCH_RC" -gt 1 ]]; then
+              echo "::error::SUSFS: the kernel patch failed hard (patch exit ${SUSFS_PATCH_RC})."
+              exit 1
+            elif [[ "$SUSFS_PATCH_RC" -eq 1 ]]; then
+              echo "::warning::SUSFS: the kernel patch did not apply cleanly; applying the fixups in .github/susfs-fixups"
+            fi
+            for FX in "${GITHUB_WORKSPACE}"/.github/susfs-fixups/*.patch; do
+              [[ -e "$FX" ]] || continue
+              TARGET=$(sed -n 's/^+++ b\///p' "$FX" | head -n1)
+              if [[ -z "$TARGET" || ! -f "${TARGET}.rej" ]]; then
+                echo "==> SUSFS fixup $(basename "$FX"): not needed"
+                continue
+              fi
+              echo "==> SUSFS fixup $(basename "$FX") for ${TARGET}"
+              patch -p1 --no-backup-if-mismatch < "$FX"
+              rm -f "${TARGET}.rej"
+            done
+            REMAINING_REJ=$(find . -name '*.rej' -print)
+            if [[ -n "$REMAINING_REJ" ]]; then
+              echo "::error::SUSFS: the kernel patch still has rejected hunks; adapt .github/susfs-fixups for this kernel source."
+              echo "$REMAINING_REJ"
+              exit 1
+            fi
+            echo "==> SUSFS: kernel patch applied (with fixups if needed)"
 
             # Official KernelSU ships no SUSFS Kconfig/hooks of its own (SUSFS would be silently compiled out).
             # Try the KernelSU-side patch from the susfs repo; dry-run first (and -F0, no fuzz) so a mismatch never half-patches or misplaces hunks.
