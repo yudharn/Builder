@@ -5,7 +5,7 @@ name: Morphe YouTube + YouTube Music + Gboard (Root)
 #  2. For each app: find the newest version SUPPORTED by those patches
 #  3. Download the stock APK (APKPure via apkeep, or from apk_url)
 #  4. Patch each app twice: ROOT (original package, no MicroG) and NONROOT
-#     (YouTube apps with "GmsCore support", Gboard with a renamed package)
+#     (YouTube apps with "MicroG support", formerly "GmsCore support"; Gboard with a renamed package)
 #  5. Upload to GitHub Releases (skipped if this version combo was already built)
 #  Gboard (jasonwu1994/Gboard-patches) is built by its own job and goes into the same
 #  release, plus a separate Gboard-only release holding its ROOT and NONROOT APKs
@@ -1978,7 +1978,7 @@ jobs:
             echo "::warning::KEYSTORE_BASE64 is not set: signing with a random key (still installs fine with signature verification disabled)."
           fi
 
-      - name: Patch ${{ matrix.app }} (no GmsCore/MicroG)
+      - name: Patch ${{ matrix.app }} (no MicroG/GmsCore)
         if: steps.check.outputs.skip != 'true'
         id: patch
         run: |
@@ -1986,12 +1986,14 @@ jobs:
           mkdir -p out
           OUT="out/${{ steps.check.outputs.name }}"
 
-          # -d "GmsCore support" : no MicroG, keep the original package name
+          # -d "MicroG support" / "GmsCore support" : no MicroG, keep the original package
+          #   name (the patch was renamed in patches 2.9.0; pass both so old bundles and
+          #   the current one both keep it off - an unknown name is ignored by the CLI)
           # -d "Custom branding" : keep the original app icon & name
           PATCHED="$OUT"
           if [ "$SIGNATURE" = "original" ]; then PATCHED="out/unsigned.apk"; fi
 
-          ARGS=(patch -p bins/patches.mpp -e "Disable Play Store updates" -d "GmsCore support" -d "Custom branding" -o "$PATCHED" -r out/result.json --continue-on-error)
+          ARGS=(patch -p bins/patches.mpp -e "Disable Play Store updates" -d "MicroG support" -d "GmsCore support" -d "Custom branding" -o "$PATCHED" -r out/result.json --continue-on-error)
           if [ "${FORCE_PATCH:-false}" = "true" ] || [ "${AUTO_FORCE:-false}" = "true" ]; then ARGS+=(--force); fi
           if [ -n "$STRIPLIBS" ]; then ARGS+=(--striplibs "$STRIPLIBS"); fi
           if [ "$SIGNATURE" = "original" ]; then
@@ -2047,14 +2049,15 @@ jobs:
             || { echo "::error::Patched APK is missing native libs for $REQ_ARCH"; exit 1; }
 
           # Guard the ROOT build against a renamed/removed patch in a future
-          # bundle: "GmsCore support" must stay off (original package name) and
-          # "Disable Play Store updates" must have raised the version code.
+          # bundle: "MicroG support" (formerly "GmsCore support") must stay off
+          # (original package name) and "Disable Play Store updates" must have
+          # raised the version code.
           AAPT2=$(find "${ANDROID_HOME:-/nonexistent}/build-tools" -name aapt2 -type f 2>/dev/null | sort -V | tail -n1 || true)
           if [ -n "$AAPT2" ]; then
             BADGING=$("$AAPT2" dump badging "$OUT")
             GOT_PKG=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$BADGING" | head -n1)
             GOT_VC=$(sed -n "s/^package: name='[^']*' versionCode='\([0-9]*\)'.*/\1/p" <<< "$BADGING" | head -n1)
-            [ "$GOT_PKG" = "$PKG" ] || { echo "::error::ROOT $APP has the wrong package: $GOT_PKG (expected $PKG); has \"GmsCore support\" been renamed?"; exit 1; }
+            [ "$GOT_PKG" = "$PKG" ] || { echo "::error::ROOT $APP has the wrong package: $GOT_PKG (expected $PKG); has \"MicroG support\"/\"GmsCore support\" been renamed or re-enabled?"; exit 1; }
             echo "ROOT package OK: $GOT_PKG"
             if [ -n "$GOT_VC" ] && [ "$GOT_VC" != "2147483647" ]; then
               echo "::warning::ROOT $APP version code is $GOT_VC, not 2147483647: Play Store updates may not be disabled (has \"Disable Play Store updates\" been renamed?)"
@@ -2066,7 +2069,7 @@ jobs:
           sha256sum "$OUT"
           echo "out=$OUT" >> "$GITHUB_OUTPUT"
 
-      - name: Patch ${{ matrix.app }} (NONROOT, GmsCore)
+      - name: Patch ${{ matrix.app }} (NONROOT, MicroG)
         if: steps.check.outputs.skip != 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -2079,8 +2082,9 @@ jobs:
           OUT_NR="out/${{ steps.check.outputs.name_nonroot }}"
           PATCHED_NR="out/unsigned-nonroot.apk"
 
-          # NONROOT: "GmsCore support" stays enabled (renamed package, works with a
-          # separate GmsCore/MicroG app). "Custom branding" stays disabled. Built
+          # NONROOT: "MicroG support" (formerly "GmsCore support") stays enabled
+          # (renamed package, works with a separate GmsCore/MicroG app). "Custom branding"
+          # stays disabled. Built
           # unsigned so "Check for updates" can be added like the ROOT build, then
           # aligned and signed with the build keystore.
           ARGS=(patch -p bins/patches.mpp -e "Disable Play Store updates" -d "Custom branding" -o "$PATCHED_NR" -r out/result-nonroot.json --continue-on-error --unsigned)
@@ -2210,7 +2214,7 @@ jobs:
             echo "### $APP ${{ steps.apk.outputs.version }} · patches ${PTN#v}"
             echo "ROOT package: \`$PKG\` (original, no MicroG, original Google signature with signature=original; Android's installer will reject it unless signature verification is disabled on the device, e.g. CorePatch - otherwise install NONROOT)."
             if [ -n "$PKG_NR" ]; then
-              echo "NONROOT package: \`$PKG_NR\` (\`GmsCore support\` on; install a GmsCore/MicroG app separately to sign in)."
+              echo "NONROOT package: \`$PKG_NR\` (\`MicroG support\` on; install a GmsCore/MicroG app separately to sign in)."
             fi
             echo "Play Store updates are disabled in both builds (version code set to maximum), so the Play Store never auto-updates or downgrades them; update from this repo instead."
             if [ -n "$FAILED" ]; then
@@ -4087,7 +4091,7 @@ jobs:
             echo
             echo "YouTube and YouTube Music check this repo on start and offer the new build when there is one."
             echo
-            echo "**ROOT** builds keep the original package names. YouTube apps are without MicroG: \`GmsCore support\` and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled."
+            echo "**ROOT** builds keep the original package names. YouTube apps are without MicroG: \`MicroG support\` (formerly \`GmsCore support\`) and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled."
             echo "**NONROOT** builds: YouTube \`app.morphe.android.youtube\` and YouTube Music \`app.morphe.android.apps.youtube.music\` (sign in with the bundled MicroG Re below), Gboard \`com.google.android.inputmethod.yudharn.latin\` (installs alongside stock Gboard). Non-root builds are signed with the build keystore; when no keystore secret is configured the signature changes per release, so uninstall the previous non-root build before updating."
             echo "MicroG Re \`$MICROG_ASSET\` is included in this release (newest build from [MorpheApp/MicroG-RE](https://github.com/MorpheApp/MicroG-RE/releases), for signing in on the non-root YouTube apps)."
             echo "Gboard ROOT + NONROOT are also published as a separate Gboard-only release."
