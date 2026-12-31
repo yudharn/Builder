@@ -65,6 +65,7 @@ public final class YudharnUpdateCheck {
 
     private static volatile boolean installed;
     private static volatile boolean running;
+    private static volatile Update pendingUpdate;
 
     private YudharnUpdateCheck() {
     }
@@ -153,6 +154,7 @@ public final class YudharnUpdateCheck {
             } catch (Throwable t) {
                 Log.w(TAG, "cannot graft settings row", t);
             }
+            showPendingUpdate(activity);
             check(activity);
         }
 
@@ -284,13 +286,23 @@ public final class YudharnUpdateCheck {
                 public void run() {
                     try {
                         final Update u = fetch(activity, app);
-                        prefs.edit().putLong(PREF_LAST_CHECK, now).apply();
-                        if (u.error != null || !u.newer || u.skipped) return;
+                        if (u.error != null) return; // don't throttle on transient network errors
+                        if (!u.newer || u.skipped) {
+                            prefs.edit().putLong(PREF_LAST_CHECK, now).apply();
+                            return;
+                        }
                         activity.runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
                                 try {
-                                    if (activity.isFinishing()) return;
+                                    if (activity.isFinishing() || activity.isDestroyed()) {
+                                        // Activity went away (e.g. splash); show on the next resumed one.
+                                        pendingUpdate = u;
+                                        return;
+                                    }
+                                    // Mark as checked only when we can actually show the dialog.
+                                    prefs.edit().putLong(PREF_LAST_CHECK, System.currentTimeMillis()).apply();
+                                    pendingUpdate = null;
                                     showUpdateDialog(activity, u);
                                 } catch (Throwable t) {
                                     Log.w(TAG, "cannot show update dialog", t);
@@ -307,6 +319,29 @@ public final class YudharnUpdateCheck {
         } catch (Throwable t) {
             running = false;
             Log.w(TAG, "Update check failed", t);
+        }
+    }
+
+    private static void showPendingUpdate(final Activity activity) {
+        final Update u = pendingUpdate;
+        if (u == null) return;
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        try {
+            if (u.skipped || !u.newer) {
+                pendingUpdate = null;
+                return;
+            }
+            // Re-check skip status in case user skipped in another flow.
+            String skipped = prefs(activity).getString(PREF_SKIPPED, "");
+            if (u.tag != null && u.tag.equals(skipped)) {
+                pendingUpdate = null;
+                return;
+            }
+            pendingUpdate = null;
+            prefs(activity).edit().putLong(PREF_LAST_CHECK, System.currentTimeMillis()).apply();
+            showUpdateDialog(activity, u);
+        } catch (Throwable t) {
+            Log.w(TAG, "cannot show pending update dialog", t);
         }
     }
 
