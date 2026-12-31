@@ -4482,7 +4482,7 @@ jobs:
               {
                 echo "MovieBox $MB · Morphe $MBP"
                 echo
-                echo "- \`$MBONLY\`: package \`$PKG\`, signed with the build keystore; installable without root/CorePatch."
+                echo "- \`$MBONLY\`: package \`com.community.oneroom\`, signed with the build keystore; installable without root/CorePatch."
                 echo
                 echo "### SHA-256"
                 echo '```'

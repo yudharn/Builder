@@ -234,11 +234,11 @@ def main():
             with zipfile.ZipFile(tmp, "w") as dst:
                 for i in infos:
                     data = replace.get(i.filename, z.read(i.filename))
-                    # DEX entries stay uncompressed; everything else keeps its compression
-                    dst.writestr(i, data,
-                                 compress_type=zipfile.ZIP_STORED if i.filename.endswith(".dex") else i.compress_type)
+                    # Preserve each entry's original compression (the big classes.dex
+                    # is DEFLATEd in the patcher output; forcing STORED would add ~45 MB).
+                    dst.writestr(i, data, compress_type=i.compress_type)
                 for name, data in new_entries.items():
-                    dst.writestr(name, data, compress_type=zipfile.ZIP_STORED)
+                    dst.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
             os.replace(tmp, apk)
     finally:
         shutil.rmtree(work, ignore_errors=True)
