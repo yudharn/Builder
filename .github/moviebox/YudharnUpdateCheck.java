@@ -646,7 +646,7 @@ public final class YudharnUpdateCheck {
             });
         }
 
-        private Object getItems(Object adapter) {
+        private List<?> getItems(Object adapter) {
             try {
                 Method m = adapter.getClass().getMethod("getData");
                 m.setAccessible(true);
