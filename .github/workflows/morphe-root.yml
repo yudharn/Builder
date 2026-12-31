@@ -16,7 +16,7 @@ on:
       apps:
         description: "Apps to build"
         type: choice
-        options: [all, youtube, music, gboard]
+        options: [all, youtube, music, gboard, moviebox]
         default: all
       patches_channel:
         description: "Morphe patches channel"
@@ -49,6 +49,14 @@ on:
         default: ""
       gboard_apk_url:
         description: "Optional: direct link to a stock Gboard APK (single arm64-v8a APK)"
+        type: string
+        default: ""
+      moviebox_apk_url:
+        description: "Optional: direct link to a stock MovieBox APK (arm64-v8a + armeabi-v7a)"
+        type: string
+        default: ""
+      moviebox_patches_tag:
+        description: "Optional: hxreborn/morphe-patches tag to build MovieBox with (empty = the channel's newest)"
         type: string
         default: ""
       include_experimental:
@@ -161,6 +169,7 @@ jobs:
           case "$APPS" in
             youtube) M="[$YT]" ;;
             gboard)  M="[]" ;;
+            moviebox) M="[]" ;;
             music)   M="[$YTM]" ;;
             *)       M="[$YT,$YTM]" ;;
           esac
@@ -173,7 +182,7 @@ jobs:
 
   build:
     needs: plan
-    if: inputs.apps != 'gboard'
+    if: inputs.apps != 'gboard' && inputs.apps != 'moviebox'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -3918,8 +3927,320 @@ jobs:
           path: ${{ runner.temp }}/out/
           retention-days: 3
 
+  moviebox:
+    needs: plan
+    if: contains(fromJSON('["all","moviebox"]'), inputs.apps || 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    name: MovieBox
+    env:
+      PKG: com.community.oneroom
+      PATCH_REPO: hxreborn/morphe-patches
+      OFFICIAL_CERT: 03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410
+      MB_PATCH_TAG_OVERRIDE: ${{ inputs.moviebox_patches_tag }}
+    steps:
+      - name: Checkout workflow helpers
+        uses: actions/checkout@v7
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install smali tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq smali
+
+      - name: Find the version supported by the patches
+        run: |
+          set -euo pipefail
+          PATCH_TAG="$MB_PATCH_TAG_OVERRIDE"
+          if [ -z "$PATCH_TAG" ]; then
+            if [ "$CHANNEL" = "dev" ]; then
+              PATCH_TAG=$(gh api "repos/$PATCH_REPO/releases?per_page=30" --jq '[.[] | select(.draft | not)][0].tag_name')
+            else
+              PATCH_TAG=$(gh api "repos/$PATCH_REPO/releases/latest" --jq .tag_name)
+            fi
+          fi
+          [ -n "$PATCH_TAG" ] || { echo "::error::Could not resolve the hxreborn/morphe-patches release"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/bins"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/patches-list.json" \
+            "https://raw.githubusercontent.com/$PATCH_REPO/$PATCH_TAG/patches-list.json"
+          VERSION=$(jq -r --arg p "$PKG" \
+            '[.patches[] | .compatiblePackages[]? | select(.packageName == $p) | .targets[]?.version] | unique | .[]' \
+            "$RUNNER_TEMP/patches-list.json" | sort -uV | tail -n1)
+          [ -n "$VERSION" ] || { echo "::error::No MovieBox version found in patches-list.json"; exit 1; }
+          jq -r --arg p "$PKG" --arg v "$VERSION" \
+            '.patches[] | select(any(.compatiblePackages[]? | select(.packageName == $p) | .targets[]?; .version == $v)) | .name' \
+            "$RUNNER_TEMP/patches-list.json" | sort -u > "$RUNNER_TEMP/moviebox-patches.txt"
+          [ -s "$RUNNER_TEMP/moviebox-patches.txt" ] || { echo "::error::No MovieBox patches compatible with $VERSION"; exit 1; }
+          {
+            echo "PATCH_TAG=$PATCH_TAG"
+            echo "VERSION=$VERSION"
+            echo "APK_NAME=MovieBox-${VERSION%%-*}-Morphe-${PATCH_TAG#v}-ROOT.apk"
+            echo "APK_NAME_NONROOT=MovieBox-${VERSION%%-*}-Morphe-${PATCH_TAG#v}-NONROOT.apk"
+          } >> "$GITHUB_ENV"
+          echo "Patches $PATCH_TAG -> MovieBox $VERSION"
+
+      - name: Check the latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.MORPHE_PAT }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          HAVE=$(gh api "repos/$RELEASE_REPO/releases/latest" --jq '.assets[].name' 2>/dev/null || true)
+          if [ "$FORCE_BUILD" != "true" ] && grep -qxF "$APK_NAME" <<< "$HAVE" && grep -qxF "$APK_NAME_NONROOT" <<< "$HAVE"; then
+            echo "$APK_NAME and $APK_NAME_NONROOT are already in the latest release; skipping MovieBox (the release job carries it over)."
+            echo "reused" > "$RUNNER_TEMP/out/moviebox.status"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Morphe CLI and patches
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bins"
+          gh release download "$PATCH_TAG" -R "$PATCH_REPO" -p '*.mpp' -O patches.mpp
+          patcher_of() {
+            curl -fsSL --retry 2 "https://raw.githubusercontent.com/$1/$2/gradle/libs.versions.toml" 2>/dev/null \
+              | sed -n 's/^morphe-patcher *= *"\([^"]*\)".*/\1/p' | head -n1
+          }
+          mm() { local v="${1%%-*}"; echo "${v%.*}"; }
+          WANT=$(patcher_of "$PATCH_REPO" "$PATCH_TAG" || true)
+          mapfile -t TAGS < <(gh api "repos/MorpheApp/morphe-desktop/releases?per_page=30" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          : > cli_order.txt
+          if [ -n "$WANT" ]; then
+            for t in "${TAGS[@]}"; do
+              HAVE=$(patcher_of MorpheApp/morphe-desktop "$t" || true)
+              if [ -n "$HAVE" ] && [ "$(mm "$HAVE")" = "$(mm "$WANT")" ]; then
+                echo "$t" >> cli_order.txt
+                echo "MovieBox patches $PATCH_TAG use morphe-patcher $WANT; Morphe CLI $t has $HAVE"
+                break
+              fi
+            done
+          fi
+          printf '%s\n' "${TAGS[@]:0:4}" >> cli_order.txt
+          awk '!seen[$0]++' cli_order.txt > cli_order.tmp && mv cli_order.tmp cli_order.txt
+          echo "Morphe CLI order:"; cat cli_order.txt
+
+      - name: Build the MovieBox update checker
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          PLATFORM=$(find "$ANDROID_HOME/platforms" -mindepth 1 -maxdepth 1 -name 'android-*' | sort -V | tail -n1)
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          SRC="$RUNNER_TEMP/mbuc/src/hx/updatecheck"
+          mkdir -p "$SRC" "$RUNNER_TEMP/mbuc/classes" "$RUNNER_TEMP/mbuc/smali"
+          cp "$GITHUB_WORKSPACE/.github/moviebox/YudharnUpdateCheck.java" "$SRC/YudharnUpdateCheck.java"
+          sed -i "s#@RELEASE_REPO@#$RELEASE_REPO#;s#@MB_PATCH_VERSION@#${PATCH_TAG#v}#" "$SRC/YudharnUpdateCheck.java"
+          javac --release 8 -nowarn -cp "$PLATFORM/android.jar" -d "$RUNNER_TEMP/mbuc/classes" "$SRC/YudharnUpdateCheck.java"
+          "$TOOLS/d8" --release --min-api 29 --lib "$PLATFORM/android.jar" --output "$RUNNER_TEMP/mbuc" $(find "$RUNNER_TEMP/mbuc/classes" -name '*.class')
+          baksmali d --api 29 "$RUNNER_TEMP/mbuc/classes.dex" -o "$RUNNER_TEMP/mbuc/smali"
+          test -f "$RUNNER_TEMP/mbuc/smali/hx/updatecheck/YudharnUpdateCheck.smali"
+
+      - name: Download the stock MovieBox APK
+        if: steps.check.outputs.skip != 'true'
+        env:
+          APK_URL: ${{ inputs.moviebox_apk_url }}
+        run: |
+          set -euo pipefail
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          OUT="$RUNNER_TEMP/stock.apk"
+          check() {
+            local apk="$1" entries badging pkg ver certs
+            entries=$(unzip -Z1 "$apk") || { echo "::warning::Not an APK (probably a web page, not a direct link)"; return 1; }
+            grep -qx 'AndroidManifest.xml' <<< "$entries" \
+              || { echo "::warning::Need a single APK, not a bundle (apkm/xapk/apks)"; return 1; }
+            grep -q '^lib/arm64-v8a/' <<< "$entries" \
+              || { echo "::warning::APK has no arm64-v8a libraries"; return 1; }
+            badging=$("$TOOLS/aapt2" dump badging "$apk") || return 1
+            pkg=$(sed -n "s/^package: name='\([^']*\\)'.*/\1/p" <<< "$badging")
+            ver=$(sed -n "s/^package: .*versionName='\([^']*\\)'.*/\1/p" <<< "$badging")
+            [ "$pkg" = "$PKG" ] || { echo "::warning::Wrong package: $pkg"; return 1; }
+            [ "$ver" = "$VERSION" ] || { echo "::warning::APK version is '$ver', patches need '$VERSION'"; return 1; }
+            certs=$("$TOOLS/apksigner" verify --print-certs "$apk") || return 1
+            if grep -qi "SHA-256 digest: $OFFICIAL_CERT" <<< "$certs"; then
+              echo "APK OK: $pkg $ver (signer $OFFICIAL_CERT)"
+              return 0
+            fi
+            echo "::warning::APK is not signed by the official MovieBox certificate"
+            return 1
+          }
+          if [ -n "$APK_URL" ]; then
+            curl -fL --retry 3 -o "$OUT" "$APK_URL" || { echo "::error::Could not download the APK from moviebox_apk_url"; exit 1; }
+          else
+            python3 -I "$GITHUB_WORKSPACE/.github/moviebox/fetch_moviebox.py" "$VERSION" "$OUT" \
+              || { echo "::error::Could not download MovieBox $VERSION from Uptodown. Set the moviebox_apk_url input."; exit 1; }
+          fi
+          check "$OUT" || { echo "::error::The MovieBox $VERSION APK can't be used (see the warning above). Set the moviebox_apk_url input."; exit 1; }
+
+      - name: Patch MovieBox
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          STOCK="$RUNNER_TEMP/stock.apk"
+          PATCHED="$RUNNER_TEMP/unsigned.apk"
+          PATCH_ARGS=(-e "Disable Play Store updates")
+          while IFS= read -r p; do
+            [ -n "$p" ] && PATCH_ARGS+=(-e "$p")
+          done < "$RUNNER_TEMP/moviebox-patches.txt"
+          CLI_USED=""
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            echo "== Patching MovieBox with Morphe CLI $t =="
+            gh release download "$t" -R MorpheApp/morphe-desktop -p '*-all.jar' \
+              -O "$RUNNER_TEMP/bins/morphe.jar" --clobber || { echo "::warning::Cannot download Morphe CLI $t"; continue; }
+            rm -f "$PATCHED"
+            if java -jar "$RUNNER_TEMP/bins/morphe.jar" patch -p "$RUNNER_TEMP/bins/patches.mpp" \
+                 "${PATCH_ARGS[@]}" -r "$RUNNER_TEMP/result.json" --unsigned --continue-on-error \
+                 -o "$PATCHED" "$STOCK" \
+               && [ -s "$PATCHED" ]; then
+              CLI_USED="$t"
+              break
+            fi
+            echo "::warning::MovieBox patches $PATCH_TAG failed with Morphe CLI $t, trying the next one"
+          done < "$RUNNER_TEMP/bins/cli_order.txt"
+          [ -n "$CLI_USED" ] || { echo "::error::MovieBox patches $PATCH_TAG failed with every Morphe CLI tried"; exit 1; }
+          echo "Patched with Morphe CLI $CLI_USED"
+          echo "CLI_USED=$CLI_USED" >> "$GITHUB_ENV"
+          sha256sum "$PATCHED"
+
+      - name: Add the MovieBox update checker
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          python3 -I "$GITHUB_WORKSPACE/.github/moviebox/moviebox_updatecheck_patch.py" \
+            "$RUNNER_TEMP/unsigned.apk" "$RUNNER_TEMP/mbuc/smali"
+
+      - name: Build ROOT and NONROOT MovieBox APKs
+        if: steps.check.outputs.skip != 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEYSTORE_ENTRY_PASSWORD: ${{ secrets.KEYSTORE_ENTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          PATCHED="$RUNNER_TEMP/unsigned.apk"
+          STOCK="$RUNNER_TEMP/stock.apk"
+          FINAL="$RUNNER_TEMP/out/$APK_NAME"
+          FINAL_NR="$RUNNER_TEMP/out/$APK_NAME_NONROOT"
+          mkdir -p "$RUNNER_TEMP/out"
+          "$TOOLS/zipalign" -f -P 16 4 "$PATCHED" "$PATCHED.aligned" 2>/dev/null \
+            || "$TOOLS/zipalign" -f -p 4 "$PATCHED" "$PATCHED.aligned"
+          python3 -I "$GITHUB_WORKSPACE/.github/moviebox/keep_original_signature.py" \
+            "$STOCK" "$PATCHED.aligned" "$FINAL"
+          "$TOOLS/zipalign" -c 4 "$FINAL" || { echo "::error::ROOT MovieBox is not aligned"; exit 1; }
+          GOT_PKG=$( "$TOOLS/aapt2" dump badging "$FINAL" | sed -n "s/^package: name='\([^']*\\)'.*/\1/p")
+          GOT_VER=$( "$TOOLS/aapt2" dump badging "$FINAL" | sed -n "s/^package: .*versionName='\([^']*\\)'.*/\1/p")
+          [ "$GOT_PKG" = "$PKG" ] || { echo "::error::Wrong ROOT package: $GOT_PKG"; exit 1; }
+          [ "$GOT_VER" = "$VERSION" ] || { echo "::error::Wrong ROOT version: $GOT_VER (expected $VERSION)"; exit 1; }
+          echo "ROOT MovieBox OK: $GOT_PKG $GOT_VER (original signature block copied)"
+          sha256sum "$FINAL"
+          KS_FILE="$RUNNER_TEMP/morphe.keystore"
+          KS_ALIAS="${KEYSTORE_ALIAS:-Morphe}"
+          KS_PASS="${KEYSTORE_PASSWORD:-}"
+          KS_ENTRY_PASS="${KEYSTORE_ENTRY_PASSWORD:-$KS_PASS}"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+            echo "NonROOT: signing with the keystore from secrets."
+          else
+            KS_FILE="$RUNNER_TEMP/yudharn-moviebox-nonroot.keystore"
+            KS_ALIAS="yudharn"; KS_PASS="yudharn-moviebox-nonroot"; KS_ENTRY_PASS="$KS_PASS"
+            rm -f "$KS_FILE"
+            keytool -genkeypair -keystore "$KS_FILE" -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$KS_PASS" -keypass "$KS_ENTRY_PASS" \
+              -dname "CN=Yudharn" >/dev/null 2>&1 \
+              || { echo "::error::Generating a signing keystore failed"; exit 1; }
+            echo "::warning::NonROOT MovieBox signed with a fresh key: users must uninstall the previous non-root build before updating."
+          fi
+          "$TOOLS/apksigner" sign --ks "$KS_FILE" --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_ENTRY_PASS" \
+            --v1-signing-enabled false --v4-signing-enabled false \
+            --out "$FINAL_NR" "$PATCHED.aligned"
+          "$TOOLS/zipalign" -c 4 "$FINAL_NR" || { echo "::error::NonROOT MovieBox is not aligned"; exit 1; }
+          NR_CERTS=$("$TOOLS/apksigner" verify --verbose --print-certs "$FINAL_NR") \
+            || { echo "::error::NonROOT MovieBox signature verification failed"; exit 1; }
+          NR_CERT=$(sed -n 's/.*SHA-256 digest: *//p' <<< "$NR_CERTS" | head -n1 | tr 'A-F' 'a-f')
+          [ -n "$NR_CERT" ] || { echo "::error::Could not read the NonROOT signing certificate"; exit 1; }
+          [ "$NR_CERT" != "$OFFICIAL_CERT" ] || { echo "::error::NonROOT MovieBox is signed with the stock certificate"; exit 1; }
+          GOT_PKG=$( "$TOOLS/aapt2" dump badging "$FINAL_NR" | sed -n "s/^package: name='\([^']*\\)'.*/\1/p")
+          GOT_VER=$( "$TOOLS/aapt2" dump badging "$FINAL_NR" | sed -n "s/^package: .*versionName='\([^']*\\)'.*/\1/p")
+          [ "$GOT_PKG" = "$PKG" ] || { echo "::error::Wrong NonROOT package: $GOT_PKG"; exit 1; }
+          [ "$GOT_VER" = "$VERSION" ] || { echo "::error::Wrong NonROOT version: $GOT_VER (expected $VERSION)"; exit 1; }
+          echo "NonROOT MovieBox OK: $GOT_PKG $GOT_VER (signer $NR_CERT)"
+          sha256sum "$FINAL_NR"
+
+      - name: Fail on failed patches (MovieBox)
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          ALLOW="${{ inputs.allow_patch_failures }}"
+          F="$RUNNER_TEMP/result.json"
+          [ -f "$F" ] || { echo "::error::MovieBox patch result.json is missing"; exit 1; }
+          SUCCESS=$(jq -r '.success // false' "$F" 2>/dev/null || echo false)
+          if [ "$SUCCESS" != "true" ]; then
+            REASON=$(jq -r '.failureReason // "unknown error"' "$F" 2>/dev/null || true)
+            echo "::error::MovieBox patching failed: ${REASON:-unknown error}"
+            exit 1
+          fi
+          # Every explicitly enabled MovieBox patch must be in appliedPatches.
+          EXPECTED=$( { cat "$RUNNER_TEMP/moviebox-patches.txt"; echo "Disable Play Store updates"; } | sort -u)
+          APPLIED=$(jq -r '.appliedPatches[]?' "$F" 2>/dev/null | sort -u)
+          MISSING=$(comm -23 <(echo "$EXPECTED") <(echo "$APPLIED"))
+          if [ -n "$MISSING" ]; then
+            echo "::error::MovieBox patches missing from the result: $(echo "$MISSING" | tr '\n' ' ')"
+            exit 1
+          fi
+          NAMES=$(jq -r '.failedPatches[]? | (.name // .patchName // tostring)' "$F" 2>/dev/null || true)
+          if [ -n "$NAMES" ]; then
+            COUNT=$(grep -c . <<< "$NAMES")
+            LIST=$(tr '\n' ',' <<< "$NAMES" | sed 's/,$//;s/,/, /g' | cut -c1-300)
+            if [ "$ALLOW" != "true" ]; then
+              echo "::error::MovieBox: $COUNT patch(es) failed to apply: $LIST"
+              echo "::error::A patch failed to apply, so this build is not published. Re-run with allow_patch_failures=true to publish it anyway."
+              exit 1
+            fi
+            echo "::warning::MovieBox: $COUNT patch(es) failed to apply: $LIST"
+          else
+            echo "All patches applied cleanly"
+          fi
+
+      - name: Write release notes for MovieBox
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          FAILED=$(jq -r '.failedPatches[]? | (.name // .patchName // tostring)' "$RUNNER_TEMP/result.json" 2>/dev/null || true)
+          APPLIED=$(jq -r '.appliedPatches | length' "$RUNNER_TEMP/result.json" 2>/dev/null || echo '?')
+          {
+            echo "### MovieBox $VERSION"
+            echo "ROOT package: \`$PKG\` (original MovieBox signature block copied unchanged; CorePatch or another signature check bypass is needed to install it, replaces stock MovieBox)."
+            echo "NonROOT package: \`$PKG\` (signed with the build keystore; installable without root/CorePatch, replaces stock/ROOT MovieBox when the signature differs)."
+            echo "Patches $PATCH_TAG by [hxreborn](https://github.com/$PATCH_REPO), build by Yudharn (Morphe CLI $CLI_USED, $APPLIED patches applied)."
+            echo "Settings entry: **hxreborn patches**; MovieBox settings also has **Check for updates** above the privacy row. It checks this repo's latest release and offers the ROOT or NonROOT APK matching the installed signature."
+            echo "MovieBox checks this repo on start and shows an update dialog when a newer build or patch bundle is released. Play Store updates are disabled in both builds."
+            if [ -n "$FAILED" ]; then
+              echo "Patch failures (published because allow_patch_failures=true): $FAILED"
+            fi
+          } > "$RUNNER_TEMP/out/moviebox.md"
+          echo "built" > "$RUNNER_TEMP/out/moviebox.status"
+
+      - name: Upload MovieBox
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk-moviebox
+          path: ${{ runner.temp }}/out/
+          retention-days: 3
+
   release:
-    needs: [plan, build, gboard]
+    needs: [plan, build, gboard, moviebox]
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     env:
@@ -3948,7 +4269,7 @@ jobs:
 
           # An app that wasn't built this run (not selected, or its build failed)
           # is carried over from the latest release so the release always has all of them.
-          for pat in 'YouTube-[0-9]*-ROOT' 'YouTube-[0-9]*-NONROOT' 'YouTube-Music-*-ROOT' 'YouTube-Music-*-NONROOT' 'Gboard-*-ROOT' 'Gboard-*-NONROOT'; do
+          for pat in 'YouTube-[0-9]*-ROOT' 'YouTube-[0-9]*-NONROOT' 'YouTube-Music-*-ROOT' 'YouTube-Music-*-NONROOT' 'Gboard-*-ROOT' 'Gboard-*-NONROOT' 'MovieBox-*-ROOT' 'MovieBox-*-NONROOT'; do
             if ! compgen -G "$pat.apk" >/dev/null; then
               gh release download -R "$RELEASE_REPO" -p "$pat.apk" -D . 2>/dev/null \
                 && echo "Carried over $pat from the latest release" \
@@ -3964,6 +4285,8 @@ jobs:
 
           GB=$(compgen -G 'Gboard-*-ROOT.apk' | head -n1 | sed -E 's/^Gboard-([^-]+)-.*/\1/' || true)
           GBP=$(patch_of 'Gboard-*-ROOT.apk')
+          MB=$(compgen -G 'MovieBox-*-ROOT.apk' | head -n1 | sed -E 's/^MovieBox-([^-]+)-.*/\1/' || true)
+          MBP=$(patch_of 'MovieBox-*-ROOT.apk')
 
           # Publish a release only once every asset has uploaded: assets go to a draft under a
           # temporary tag first, and the live tag is swapped in only at the end. A failed or
@@ -4038,6 +4361,7 @@ jobs:
                 youtube) v="$YT"; p="$YTP" ;;
                 music)   v="$YTM"; p="$YTMP" ;;
                 gboard)  v="$GB"; p="$GBP" ;;
+                moviebox) v="$MB"; p="$MBP" ;;
               esac
               {
                 echo "### $2 $v · patches ${p#v}"
@@ -4052,6 +4376,7 @@ jobs:
           carry_notes youtube 'YouTube' '^### YouTube [0-9]'
           carry_notes music   'YouTube Music' '^### YouTube Music [0-9]'
           carry_notes gboard  'Gboard' '^### Gboard [0-9]'
+          carry_notes moviebox 'MovieBox' '^### MovieBox [0-9]'
 
           # Always bundle the newest MicroG Re build (needed to sign in on the
           # NONROOT YouTube apps): the plain microg-<version>.apk asset of the
@@ -4082,19 +4407,21 @@ jobs:
             TITLE="${TITLE:+$TITLE & }YouTube Music $YTM"
           fi
           if [ -n "$GB" ]; then TAG="$TAG-gb-$GB-p$GBP"; TITLE="${TITLE:+$TITLE & }Gboard $GB"; fi
+          if [ -n "$MB" ]; then TAG="$TAG-mb-$MB"; if [ -n "$MBP" ] && [ "$MBP" != "${PATCH_TAG#v}" ]; then TAG="$TAG-p$MBP"; fi; TITLE="${TITLE:+$TITLE & }MovieBox $MB"; fi
           TITLE="$TITLE · Morphe $PATCH_TAG (Root + NonRoot)"
 
           {
-            echo "**Patches per app** YouTube ${YTP:-?} · YouTube Music ${YTMP:-?} · Gboard ${GBP:-?} · CLI $CLI_TAG"
+            echo "**Patches per app** YouTube ${YTP:-?} · YouTube Music ${YTMP:-?} · Gboard ${GBP:-?} · MovieBox ${MBP:-?} · CLI $CLI_TAG"
             echo
             echo "YouTube apps settings entry: **$SETTINGS_TITLE**"
             echo
             echo "YouTube and YouTube Music check this repo on start and offer the new build when there is one."
             echo
-            echo "**ROOT** builds keep the original package names. YouTube apps are without MicroG: \`MicroG support\` (formerly \`GmsCore support\`) and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled."
-            echo "**NONROOT** builds: YouTube \`app.morphe.android.youtube\` and YouTube Music \`app.morphe.android.apps.youtube.music\` (sign in with the bundled MicroG Re below), Gboard \`com.google.android.inputmethod.yudharn.latin\` (installs alongside stock Gboard). Non-root builds are signed with the build keystore; when no keystore secret is configured the signature changes per release, so uninstall the previous non-root build before updating."
+            echo "**ROOT** builds keep the original package names. YouTube apps are without MicroG: \`MicroG support\` (formerly \`GmsCore support\`) and \`Custom branding\` are disabled. Gboard has \`Package Rename\` disabled. MovieBox ROOT keeps the original signature block (CorePatch needed)."
+            echo "**NONROOT** builds: YouTube \`app.morphe.android.youtube\` and YouTube Music \`app.morphe.android.apps.youtube.music\` (sign in with the bundled MicroG Re below), Gboard \`com.google.android.inputmethod.yudharn.latin\` (installs alongside stock Gboard). Non-root builds are signed with the build keystore; when no keystore secret is configured the signature changes per release, so uninstall the previous non-root build before updating. MovieBox uses the same package for ROOT and NonROOT; the NonROOT build is signed with the build keystore."
             echo "MicroG Re \`$MICROG_ASSET\` is included in this release (newest build from [MorpheApp/MicroG-RE](https://github.com/MorpheApp/MicroG-RE/releases), for signing in on the non-root YouTube apps)."
             echo "Gboard ROOT + NONROOT are also published as a separate Gboard-only release."
+            echo "MovieBox ROOT + NonROOT are also published as a separate MovieBox-only release."
             if [ "${SIGNATURE}" = "original" ]; then
               echo "ROOT APKs carry the original Google signature, so your account stays signed in across updates. Signature/digest verification has to be disabled on the device (CorePatch or similar)."
             else
@@ -4102,8 +4429,8 @@ jobs:
             fi
             echo
             echo "Native libs (YouTube apps): ${STRIPLIBS:-all architectures}"
-            for id in youtube music gboard; do
-              case "$id" in youtube) name="YouTube" ;; music) name="YouTube Music" ;; *) name="Gboard" ;; esac
+            for id in youtube music gboard moviebox; do
+              case "$id" in youtube) name="YouTube" ;; music) name="YouTube Music" ;; moviebox) name="MovieBox" ;; *) name="Gboard" ;; esac
               [ -f "$id.md" ] && { echo; cat "$id.md"; }
               if [ -f "$id.status" ] && [ "$(cat "$id.status")" = "reused" ]; then
                 echo; echo "_${name}: unchanged since the previous release._"
@@ -4148,3 +4475,31 @@ jobs:
             echo "Gboard was not built this run; no separate Gboard-only release."
           fi
             
+
+          # Separate MovieBox-only release holding both MovieBox variants. Kept out of
+          # "latest" (--latest=false) so the other apps' update check still points
+          # at the combined release above.
+          if [ -f moviebox.status ] && [ "$(cat moviebox.status)" = "built" ]; then
+            MBROOT=$(compgen -G 'MovieBox-*-ROOT.apk' | head -n1 || true)
+            MBNONROOT=$(compgen -G 'MovieBox-*-NONROOT.apk' | head -n1 || true)
+            if [ -n "$MBROOT" ] && [ -n "$MBNONROOT" ] && [ -n "$MB" ]; then
+              MTAG="moviebox-${MB}-morphe-${MBP}-root-nonroot"
+              {
+                echo "MovieBox $MB · Morphe $MBP — Root + NonRoot"
+                echo
+                echo "- **ROOT** \`$MBROOT\`: package \`$PKG\`, original MovieBox signature block (CorePatch needed, replaces stock MovieBox)."
+                echo "- **NonROOT** \`$MBNONROOT\`: package \`$PKG\`, signed with the build keystore; installable without root/CorePatch, replaces stock/ROOT MovieBox when the signature differs."
+                echo
+                echo "### SHA-256"
+                echo '```'
+                sha256sum "$MBROOT" "$MBNONROOT"
+                echo '```'
+              } > moviebox-only-notes.md
+              upload_release "$MTAG" "MovieBox $MB · Morphe $MBP (Root + NonRoot)" moviebox-only-notes.md false \
+                "$MBROOT" "$MBNONROOT"
+            else
+              echo "::warning::MovieBox-only release skipped: ROOT='$MBROOT' NONROOT='$MBNONROOT' MB='$MB'"
+            fi
+          else
+            echo "MovieBox was not built this run; no separate MovieBox-only release."
+          fi
