@@ -8,9 +8,6 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageInfo;
-import android.content.pm.PackageManager;
-import android.content.pm.Signature;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.ColorDrawable;
@@ -38,7 +35,6 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,8 +44,8 @@ import java.util.regex.Pattern;
 /**
  * Update checker for the MovieBox build in this repository.
  *
- * It checks releases/latest of the release repository, offers the ROOT or NONROOT APK matching the
- * installed signing certificate, runs automatically on app start (throttled) and adds a
+ * It checks releases/latest of the release repository, offers the single signed MovieBox
+ * APK, runs automatically on app start (throttled) and adds a
  * "Check for updates" row above the privacy row in MovieBox's own settings list.
  */
 public final class YudharnUpdateCheck {
@@ -64,8 +60,6 @@ public final class YudharnUpdateCheck {
     private static final long CHECK_INTERVAL_MS = 30 * 60 * 1000L;
 
     private static final String PACKAGE = "com.community.oneroom";
-    private static final String STOCK_CERT_SHA256 =
-            "03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410";
     private static final String ROW_TITLE = "Check for updates";
     private static final String SETTINGS_ASSET = "hx_settings_menu";
 
@@ -233,7 +227,7 @@ public final class YudharnUpdateCheck {
     // Update check
     // ---------------------------------------------------------------------------------------
 
-    /** Which build of the release belongs to the running app (ROOT or NONROOT). */
+    /** The single signed MovieBox build published by this repository. */
     private static final class App {
         final String key;
         final String assetPattern;
@@ -247,9 +241,8 @@ public final class YudharnUpdateCheck {
 
         static App of(Context context) {
             if (!PACKAGE.equals(context.getPackageName())) return null;
-            boolean root = STOCK_CERT_SHA256.equalsIgnoreCase(installedCertSha256(context));
             return new App("mb",
-                    root ? "^MovieBox-.*-ROOT\\.apk$" : "^MovieBox-.*-NONROOT\\.apk$",
+                    "^MovieBox-[0-9].*\\.apk$",
                     "MovieBox");
         }
     }
@@ -410,18 +403,29 @@ public final class YudharnUpdateCheck {
 
         JSONArray assets = release.optJSONArray("assets");
         Pattern wanted = Pattern.compile(app.assetPattern);
+        JSONObject chosen = null;
+        String chosenName = null;
         for (int i = 0; assets != null && i < assets.length(); i++) {
             JSONObject a = assets.getJSONObject(i);
             String name = a.optString("name");
-            if (wanted.matcher(name).find()) {
-                u.assetName = name;
-                u.assetUrl = a.optString("browser_download_url");
-                u.assetSize = a.optLong("size");
-                break;
+            if (!wanted.matcher(name).find()) continue;
+            // Prefer the current single-APK name over legacy -ROOT/-NONROOT assets.
+            boolean legacyVariant = name.endsWith("-ROOT.apk") || name.endsWith("-NONROOT.apk");
+            if (chosen == null || (chosenName != null
+                    && (chosenName.endsWith("-ROOT.apk") || chosenName.endsWith("-NONROOT.apk"))
+                    && !legacyVariant)) {
+                chosen = a;
+                chosenName = name;
             }
+            if (!legacyVariant) break;
+        }
+        if (chosen != null) {
+            u.assetName = chosenName;
+            u.assetUrl = chosen.optString("browser_download_url");
+            u.assetSize = chosen.optLong("size");
         }
         if (u.assetName == null) {
-            u.error = "The latest release has no " + app.name + " build for this install variant.";
+            u.error = "The latest release has no " + app.name + " build.";
             return u;
         }
         String[] assetVersions = assetVersions(u.assetName);
@@ -458,11 +462,7 @@ public final class YudharnUpdateCheck {
         if (u.assetSize > 0) {
             msg.append("\n\nDownload size: ").append(String.valueOf(u.assetSize / (1024 * 1024))).append(" MB");
         }
-        if (u.assetName != null && u.assetName.endsWith("-ROOT.apk")) {
-            msg.append("\n\nROOT build keeps the original MovieBox signature, so installing it needs CorePatch (or another signature check bypass) enabled on the device; without it, install the NONROOT build instead.");
-        } else if (u.assetName != null && u.assetName.endsWith("-NONROOT.apk")) {
-            msg.append("\n\nNONROOT build is signed with the build keystore; uninstall the stock or ROOT MovieBox first if Android refuses the install.");
-        }
+        msg.append("\n\nThis build is signed with the Yudharn build keystore; install updates directly over it.");
         appendReleaseLink(activity, msg, u.releaseUrl);
 
         AlertDialog.Builder b = new AlertDialog.Builder(activity)
@@ -808,8 +808,9 @@ public final class YudharnUpdateCheck {
 
     /**
      * {app version, patches version} read from a release asset name such as
-     * "MovieBox-4.0.03.1020.03-Morphe-1.118.1-NONROOT.apk", or null when the name
-     * does not follow that pattern.
+     * "MovieBox-4.0.03.1020.03-Morphe-1.119.0-dev.1.apk" (older releases used a
+     * -ROOT/-NONROOT suffix, which is also accepted), or null when the name does
+     * not follow that pattern.
      */
     private static String[] assetVersions(String name) {
         String base = name.endsWith(".apk") ? name.substring(0, name.length() - 4) : name;
@@ -839,36 +840,6 @@ public final class YudharnUpdateCheck {
 
     private static String installedPatchesVersion() {
         return PATCH_VERSION;
-    }
-
-    private static String installedCertSha256(Context context) {
-        try {
-            PackageManager pm = context.getPackageManager();
-            PackageInfo info = pm.getPackageInfo(context.getPackageName(),
-                    PackageManager.GET_SIGNING_CERTIFICATES);
-            Signature[] sigs = null;
-            if (info.signingInfo != null) {
-                if (info.signingInfo.hasMultipleSigners()) {
-                    sigs = info.signingInfo.getApkContentsSigners();
-                } else {
-                    sigs = info.signingInfo.getSigningCertificateHistory();
-                }
-            }
-            if (sigs == null || sigs.length == 0) sigs = info.signatures;
-            if (sigs == null || sigs.length == 0) return "";
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(sigs[0].toByteArray());
-            StringBuilder sb = new StringBuilder(digest.length * 2);
-            for (int i = 0; i < digest.length; i++) {
-                int b = digest[i] & 0xff;
-                if (b < 16) sb.append('0');
-                sb.append(Integer.toHexString(b));
-            }
-            return sb.toString();
-        } catch (Throwable t) {
-            Log.w(TAG, "cannot read signing certificate", t);
-            return "";
-        }
     }
 
     private static String read(InputStream in) throws Exception {
