@@ -4122,8 +4122,12 @@ jobs:
       - name: Add the MovieBox update checker
         if: steps.check.outputs.skip != 'true'
         run: |
+          set -euo pipefail
+          # Hooks the update checker into SettingsEntry and restores the ijiami payload dexes
+          # (boot.dex, dashhook.dex) that the patcher's own dex compilation overwrites.
           python3 -I "$GITHUB_WORKSPACE/.github/moviebox/moviebox_updatecheck_patch.py" \
-            "$RUNNER_TEMP/unsigned.apk" "$RUNNER_TEMP/mbuc/smali"
+            "$RUNNER_TEMP/unsigned.apk" "$RUNNER_TEMP/mbuc/smali" "$RUNNER_TEMP/bins/patches.mpp"
+          sha256sum "$RUNNER_TEMP/unsigned.apk"
 
       - name: Build ROOT and NONROOT MovieBox APKs
         if: steps.check.outputs.skip != 'true'
