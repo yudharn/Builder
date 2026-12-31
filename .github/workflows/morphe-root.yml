@@ -4111,6 +4111,14 @@ jobs:
           echo "CLI_USED=$CLI_USED" >> "$GITHUB_ENV"
           sha256sum "$PATCHED"
 
+      - name: Save patched MovieBox APK (debug)
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: debug-moviebox-patched-apk
+          path: ${{ runner.temp }}/unsigned.apk
+          retention-days: 1
+
       - name: Add the MovieBox update checker
         if: steps.check.outputs.skip != 'true'
         run: |
