@@ -106,6 +106,7 @@ def main():
             patched_name = None
             for name, _ in sorted(dexes, key=lambda x: x[1]):
                 data = z.read(name)
+                print(f"MovieBox update check: examining {name} ({len(data)} bytes), ENTRY_CLASS_DESC present: {ENTRY_CLASS_DESC in data}")
                 if ENTRY_CLASS_DESC not in data:
                     continue
                 dex_dir = os.path.join(work, "dex-" + name)
