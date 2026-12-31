@@ -106,8 +106,27 @@ def main():
             patched_name = None
             for name, _ in sorted(dexes, key=lambda x: x[1]):
                 data = z.read(name)
-                print(f"MovieBox update check: examining {name} ({len(data)} bytes), ENTRY_CLASS_DESC present: {ENTRY_CLASS_DESC in data}")
-                if ENTRY_CLASS_DESC not in data:
+                has_entry = ENTRY_CLASS_DESC in data
+                print(f"MovieBox update check: examining {name} ({len(data)} bytes), ENTRY_CLASS_DESC present: {has_entry}")
+                if not has_entry:
+                    # Debug: still try to baksmali the smallest dex to see what's in it
+                    if len(data) < 1000000:  # only for small dexes
+                        dex_dir = os.path.join(work, "dex-" + name)
+                        tree = os.path.join(dex_dir, "tree")
+                        os.makedirs(dex_dir, exist_ok=True)
+                        in_dex = os.path.join(dex_dir, "in.dex")
+                        with open(in_dex, "wb") as f:
+                            f.write(data)
+                        if run(tool("baksmali", "baksmali.jar", "d", "--api", "29", in_dex, "-o", tree)) == 0:
+                            all_smali = []
+                            for root, _, files in os.walk(tree):
+                                for fn in files:
+                                    if fn.endswith(".smali"):
+                                        all_smali.append(os.path.join(root, fn))
+                            print(f"MovieBox update check: {name} has {len(all_smali)} smali files")
+                            for p in all_smali:
+                                if "Settings" in p or "menu" in p or "hx" in p:
+                                    print(f"  -> {p}")
                     continue
                 dex_dir = os.path.join(work, "dex-" + name)
                 tree = os.path.join(dex_dir, "tree")
@@ -118,16 +137,6 @@ def main():
                 if run(tool("baksmali", "baksmali.jar", "d", "--api", "29", in_dex, "-o", tree)):
                     print("baksmali failed for " + name + ", trying the next dex", file=sys.stderr)
                     continue
-                # Debug: list all .smali files in this dex
-                all_smali = []
-                for root, _, files in os.walk(tree):
-                    for fn in files:
-                        if fn.endswith(".smali"):
-                            all_smali.append(os.path.join(root, fn))
-                print(f"MovieBox update check: {name} has {len(all_smali)} smali files")
-                for p in all_smali:
-                    if "Settings" in p or "menu" in p or "hx" in p:
-                        print(f"  -> {p}")
                 entry_path = os.path.join(tree, ENTRY_REL)
                 if not os.path.isfile(entry_path):
                     continue
