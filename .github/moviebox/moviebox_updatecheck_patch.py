@@ -118,6 +118,16 @@ def main():
                 if run(tool("baksmali", "baksmali.jar", "d", "--api", "29", in_dex, "-o", tree)):
                     print("baksmali failed for " + name + ", trying the next dex", file=sys.stderr)
                     continue
+                # Debug: list all .smali files in this dex
+                all_smali = []
+                for root, _, files in os.walk(tree):
+                    for fn in files:
+                        if fn.endswith(".smali"):
+                            all_smali.append(os.path.join(root, fn))
+                print(f"MovieBox update check: {name} has {len(all_smali)} smali files")
+                for p in all_smali:
+                    if "Settings" in p or "menu" in p or "hx" in p:
+                        print(f"  -> {p}")
                 entry_path = os.path.join(tree, ENTRY_REL)
                 if not os.path.isfile(entry_path):
                     continue
