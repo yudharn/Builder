@@ -4085,7 +4085,9 @@ jobs:
           set -euo pipefail
           STOCK="$RUNNER_TEMP/stock.apk"
           PATCHED="$RUNNER_TEMP/unsigned.apk"
-          PATCH_ARGS=(-e "Disable Play Store updates")
+          # "Disable Play Store updates" is deliberately left out: it is not a MovieBox
+          # patch, it raises versionCode and its extension dex overwrites the ijiami payload.
+          PATCH_ARGS=()
           while IFS= read -r p; do
             [ -n "$p" ] && PATCH_ARGS+=(-e "$p")
           done < "$RUNNER_TEMP/moviebox-patches.txt"
@@ -4184,7 +4186,7 @@ jobs:
             exit 1
           fi
           # Every explicitly enabled MovieBox patch must be in appliedPatches.
-          EXPECTED=$( { cat "$RUNNER_TEMP/moviebox-patches.txt"; echo "Disable Play Store updates"; } | sort -u)
+          EXPECTED=$(sort -u "$RUNNER_TEMP/moviebox-patches.txt")
           APPLIED=$(jq -r '.appliedPatches[]?' "$F" 2>/dev/null | sort -u)
           MISSING=$(comm -23 <(echo "$EXPECTED") <(echo "$APPLIED"))
           if [ -n "$MISSING" ]; then
@@ -4216,7 +4218,7 @@ jobs:
             echo "Package: \`$PKG\` (signed with the build keystore; installable without root/CorePatch)."
             echo "Patches $PATCH_TAG by [hxreborn](https://github.com/$PATCH_REPO), build by Yudharn (Morphe CLI $CLI_USED, $APPLIED patches applied)."
             echo "Settings entry: **hxreborn patches**; MovieBox settings also has **Check for updates** above the privacy row. It checks this repo's latest release and offers the MovieBox APK."
-            echo "MovieBox checks this repo on start and shows an update dialog when a newer build or patch bundle is released. Play Store updates are disabled."
+            echo "MovieBox checks this repo on start and shows an update dialog when a newer build or patch bundle is released."
             if [ -n "$FAILED" ]; then
               echo "Patch failures (published because allow_patch_failures=true): $FAILED"
             fi
