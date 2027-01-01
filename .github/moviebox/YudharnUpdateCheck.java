@@ -14,6 +14,8 @@ import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.method.LinkMovementMethod;
@@ -30,6 +32,7 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -57,7 +60,9 @@ public final class YudharnUpdateCheck {
     private static final String PREFS = "yudharn_update_check";
     private static final String PREF_SKIPPED = "skipped_tag";
     private static final String PREF_LAST_CHECK = "last_check";
-    private static final long CHECK_INTERVAL_MS = 30 * 60 * 1000L;
+    private static final long CHECK_INTERVAL_MS = 5 * 60 * 1000L;
+    /** Wait briefly after an activity resumes before attaching the dialog to it. */
+    private static final long SHOW_DELAY_MS = 800L;
 
     private static final String PACKAGE = "com.community.oneroom";
     private static final String ROW_TITLE = "Check for updates";
@@ -65,7 +70,17 @@ public final class YudharnUpdateCheck {
 
     private static volatile boolean installed;
     private static volatile boolean running;
+    private static volatile boolean checkedThisProcess;
     private static volatile Update pendingUpdate;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static WeakReference<Activity> resumedActivity = new WeakReference<Activity>(null);
+    private static boolean resumed;
+    private static final Runnable DELIVER = new Runnable() {
+        @Override
+        public void run() {
+            deliverPendingUpdate();
+        }
+    };
 
     private YudharnUpdateCheck() {
     }
@@ -147,6 +162,8 @@ public final class YudharnUpdateCheck {
 
         @Override
         public void onActivityResumed(final Activity activity) {
+            resumedActivity = new WeakReference<Activity>(activity);
+            resumed = true;
             try {
                 if (config.settingsActivity.equals(activity.getClass().getName())) {
                     attachSettingsRow(activity);
@@ -154,8 +171,17 @@ public final class YudharnUpdateCheck {
             } catch (Throwable t) {
                 Log.w(TAG, "cannot graft settings row", t);
             }
-            showPendingUpdate(activity);
+            scheduleDelivery();
             check(activity);
+        }
+
+        @Override
+        public void onActivityPaused(Activity activity) {
+            if (resumedActivity.get() == activity) {
+                resumed = false;
+                resumedActivity = new WeakReference<Activity>(null);
+                MAIN.removeCallbacks(DELIVER);
+            }
         }
 
         private void attachSettingsRow(final Activity activity) {
@@ -210,10 +236,6 @@ public final class YudharnUpdateCheck {
 
         @Override
         public void onActivityStarted(Activity activity) {
-        }
-
-        @Override
-        public void onActivityPaused(Activity activity) {
         }
 
         @Override
@@ -276,9 +298,14 @@ public final class YudharnUpdateCheck {
             if (app == null) return;
             final SharedPreferences prefs = prefs(activity);
             final long now = System.currentTimeMillis();
-            long last = prefs.getLong(PREF_LAST_CHECK, 0L);
-            if (last > now) last = 0L; // clock moved back
-            if (now - last < CHECK_INTERVAL_MS) return;
+            // Always check once per app process (cold start), even if the previous check
+            // happened recently; throttle only repeated checks within this process.
+            if (checkedThisProcess) {
+                long last = prefs.getLong(PREF_LAST_CHECK, 0L);
+                if (last > now) last = 0L; // clock moved back
+                if (now - last < CHECK_INTERVAL_MS) return;
+            }
+            checkedThisProcess = true;
             running = true;
 
             new Thread(new Runnable() {
@@ -291,22 +318,11 @@ public final class YudharnUpdateCheck {
                             prefs.edit().putLong(PREF_LAST_CHECK, now).apply();
                             return;
                         }
-                        activity.runOnUiThread(new Runnable() {
+                        MAIN.post(new Runnable() {
                             @Override
                             public void run() {
-                                try {
-                                    if (activity.isFinishing() || activity.isDestroyed()) {
-                                        // Activity went away (e.g. splash); show on the next resumed one.
-                                        pendingUpdate = u;
-                                        return;
-                                    }
-                                    // Mark as checked only when we can actually show the dialog.
-                                    prefs.edit().putLong(PREF_LAST_CHECK, System.currentTimeMillis()).apply();
-                                    pendingUpdate = null;
-                                    showUpdateDialog(activity, u);
-                                } catch (Throwable t) {
-                                    Log.w(TAG, "cannot show update dialog", t);
-                                }
+                                pendingUpdate = u;
+                                scheduleDelivery();
                             }
                         });
                     } catch (Throwable t) {
@@ -322,10 +338,28 @@ public final class YudharnUpdateCheck {
         }
     }
 
-    private static void showPendingUpdate(final Activity activity) {
+    /** Delay briefly so a transient launcher/splash activity is not used for the dialog. */
+    private static void scheduleDelivery() {
+        MAIN.removeCallbacks(DELIVER);
+        if (pendingUpdate != null) MAIN.postDelayed(DELIVER, SHOW_DELAY_MS);
+    }
+
+    private static boolean isTransientActivity(Activity activity) {
+        String name = activity.getClass().getName();
+        String simple = activity.getClass().getSimpleName().toLowerCase();
+        return simple.contains("splash") || simple.contains("welcome") || name.contains(".splash.");
+    }
+
+    /**
+     * Shows a pending update on the currently resumed activity. Runs on the main thread and
+     * keeps the pending update until a dialog was actually attached to a stable activity.
+     */
+    private static void deliverPendingUpdate() {
         final Update u = pendingUpdate;
         if (u == null) return;
-        if (activity.isFinishing() || activity.isDestroyed()) return;
+        final Activity activity = resumedActivity.get();
+        if (!resumed || activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (isTransientActivity(activity)) return;
         try {
             if (u.skipped || !u.newer) {
                 pendingUpdate = null;
@@ -337,9 +371,11 @@ public final class YudharnUpdateCheck {
                 pendingUpdate = null;
                 return;
             }
+            AlertDialog dialog = showUpdateDialog(activity, u);
+            if (dialog == null) return;
             pendingUpdate = null;
+            // Mark as checked only after the dialog is actually visible.
             prefs(activity).edit().putLong(PREF_LAST_CHECK, System.currentTimeMillis()).apply();
-            showUpdateDialog(activity, u);
         } catch (Throwable t) {
             Log.w(TAG, "cannot show pending update dialog", t);
         }
@@ -393,6 +429,8 @@ public final class YudharnUpdateCheck {
                             if (message != null) {
                                 showInfoDialog(activity, "Couldn't check for updates", message, null);
                             } else if (result.newer) {
+                                pendingUpdate = null;
+                                MAIN.removeCallbacks(DELIVER);
                                 showUpdateDialog(activity, result);
                             } else {
                                 showUpToDateDialog(activity, result);
